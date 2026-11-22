@@ -26,6 +26,10 @@ const TOOLS = [
   "changes",
   "describe",
   "list_events",
+  "list_issues",
+  "list_projects",
+  "brief",
+  "search_artifacts",
   "issue_token",
   "revoke_token",
   "set_daily_cap",
@@ -64,6 +68,7 @@ export function describe(db: Db, actor: Actor) {
     index_version: db.indexVersion(),
     workspace: db.workspaceName(),
     issue_prefix: db.issuePrefix(),
+    next_issue_key: db.peekIssueKey(),
     statuses: db.statuses(),
     require_project: db.requireProject(),
     project_states: PROJECT_STATES,
@@ -622,26 +627,294 @@ function activeProjects(db: Db, limit: number) {
 
 const EVENT_PAGE_MAX = 200;
 
-/** Opaque cursor for `ORDER BY ts DESC, sync_id DESC`. sync_id makes the order total. */
-export function encodeEventCursor(ts: string, syncId: number): string {
-  const bytes = new TextEncoder().encode(JSON.stringify({ ts, sync_id: syncId }));
+/** Opaque page cursor: URL-safe base64 of a small JSON object. */
+function encodeCursor(value: Record<string, unknown>): string {
+  const bytes = new TextEncoder().encode(JSON.stringify(value));
   let binary = "";
   for (const byte of bytes) binary += String.fromCharCode(byte);
   return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
 }
 
-export function decodeEventCursor(cursor: string): { ts: string; sync_id: number } | null {
+function decodeCursor(cursor: string): Record<string, unknown> | null {
   try {
     const padded = cursor.replaceAll("-", "+").replaceAll("_", "/");
     const pad = padded.length % 4 === 0 ? "" : "=".repeat(4 - (padded.length % 4));
     const binary = atob(padded + pad);
     const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
-    const parsed = JSON.parse(new TextDecoder().decode(bytes)) as { ts?: unknown; sync_id?: unknown };
-    if (typeof parsed.ts !== "string" || typeof parsed.sync_id !== "number" || !Number.isInteger(parsed.sync_id)) return null;
-    return { ts: parsed.ts, sync_id: parsed.sync_id };
+    const parsed = JSON.parse(new TextDecoder().decode(bytes)) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
   } catch {
     return null;
   }
+}
+
+/** Opaque cursor for `ORDER BY ts DESC, sync_id DESC`. sync_id makes the order total. */
+export function encodeEventCursor(ts: string, syncId: number): string {
+  return encodeCursor({ ts, sync_id: syncId });
+}
+
+export function decodeEventCursor(cursor: string): { ts: string; sync_id: number } | null {
+  const parsed = decodeCursor(cursor);
+  if (!parsed || typeof parsed.ts !== "string" || typeof parsed.sync_id !== "number" || !Number.isInteger(parsed.sync_id)) return null;
+  return { ts: parsed.ts, sync_id: parsed.sync_id };
+}
+
+function invalid(db: Db, message: string) {
+  return { ok: false as const, error: "validation" as const, version: db.version(), problems: [{ message }] };
+}
+
+function pageLimit(value: unknown, fallback: number): number {
+  return Math.max(1, Math.min(200, Math.floor(typeof value === "number" && Number.isFinite(value) ? value : fallback)));
+}
+
+/**
+ * Issues, newest change first, filtered by status, assignee, and project. `assignee: "me"` is
+ * the caller; `assignee: null` is unassigned. An unknown status or project is an error, not an
+ * empty page, so a typo cannot read as "nothing to do".
+ */
+export function listIssues(
+  db: Db,
+  actor: Actor,
+  input: { status?: unknown; assignee?: unknown; project?: unknown; limit?: unknown; cursor?: unknown },
+) {
+  if (denied(actor)) return { ok: false as const, error: "forbidden" as const, version: db.version() };
+  const where = ["deleted = 0"];
+  const binds: SqlStorageValue[] = [];
+  if (input.status !== undefined) {
+    const known = db.statuses();
+    if (!Array.isArray(input.status) || input.status.length === 0 || input.status.some((item) => typeof item !== "string")) {
+      return invalid(db, "status must be a non-empty list of statuses");
+    }
+    const unknown = (input.status as string[]).filter((item) => !known.includes(item));
+    if (unknown.length) return invalid(db, `unknown status ${unknown.join(", ")}; statuses are ${known.join(", ")}`);
+    where.push(`status IN (${input.status.map(() => "?").join(",")})`);
+    binds.push(...(input.status as string[]));
+  }
+  if (input.assignee === null) {
+    where.push("assignee IS NULL");
+  } else if (input.assignee !== undefined) {
+    if (typeof input.assignee !== "string" || !input.assignee.trim()) return invalid(db, "assignee must be a name, \"me\", or null");
+    where.push("assignee = ?");
+    binds.push(input.assignee === "me" ? actor.name : input.assignee.trim());
+  }
+  if (input.project !== undefined) {
+    if (typeof input.project !== "string" || !input.project.trim()) return invalid(db, "project must be a project name or id");
+    const project = db.findProject(input.project.trim());
+    if (!project) return invalid(db, `project not found: ${input.project}`);
+    where.push("project = ?");
+    binds.push(project.id);
+  }
+  if (input.cursor !== undefined) {
+    const cursor = typeof input.cursor === "string" ? decodeCursor(input.cursor) : null;
+    if (!cursor || typeof cursor.v !== "number" || typeof cursor.id !== "string") return invalid(db, "cursor is not valid");
+    where.push("(version < ? OR (version = ? AND id < ?))");
+    binds.push(cursor.v, cursor.v, cursor.id);
+  }
+  const limit = pageLimit(input.limit, 50);
+  const rows = db.exec<Record<string, SqlStorageValue>>(
+    `SELECT id, key, title, status, priority, assignee, labels, project, due, updated_at, version
+     FROM issues WHERE ${where.join(" AND ")} ORDER BY version DESC, id DESC LIMIT ?`,
+    ...binds,
+    limit + 1,
+  );
+  const names = new Map<string, string | null>();
+  const name = (value: SqlStorageValue) => {
+    const key = String(value ?? "");
+    if (!names.has(key)) names.set(key, projectName(db, value));
+    return names.get(key)!;
+  };
+  const page = rows.slice(0, limit).map((issue) => ({
+    id: issue.id,
+    key: issue.key,
+    title: issue.title,
+    status: issue.status,
+    priority: issue.priority,
+    assignee: issue.assignee,
+    labels: parseJson(String(issue.labels), []),
+    project: name(issue.project),
+    due: issue.due,
+    updated_at: issue.updated_at,
+    version: issue.version,
+  }));
+  const last = page[page.length - 1];
+  const next = rows.length > limit && last ? encodeCursor({ v: Number(last.version), id: String(last.id) }) : null;
+  return { ok: true as const, version: db.version(), issues: page, next_cursor: next };
+}
+
+/** Projects by last activity, newest first, optionally filtered by state. */
+export function listProjects(db: Db, actor: Actor, input: { state?: unknown; limit?: unknown; cursor?: unknown }) {
+  if (denied(actor)) return { ok: false as const, error: "forbidden" as const, version: db.version() };
+  const where: string[] = [];
+  const binds: SqlStorageValue[] = [];
+  if (input.state !== undefined) {
+    if (!Array.isArray(input.state) || input.state.length === 0 || input.state.some((item) => typeof item !== "string")) {
+      return invalid(db, "state must be a non-empty list of project states");
+    }
+    const unknown = (input.state as string[]).filter((item) => !(PROJECT_STATES as readonly string[]).includes(item));
+    if (unknown.length) return invalid(db, `unknown project state ${unknown.join(", ")}; states are ${PROJECT_STATES.join(", ")}`);
+    where.push(`state IN (${input.state.map(() => "?").join(",")})`);
+    binds.push(...(input.state as string[]));
+  }
+  if (input.cursor !== undefined) {
+    const cursor = typeof input.cursor === "string" ? decodeCursor(input.cursor) : null;
+    if (!cursor || typeof cursor.at !== "string" || typeof cursor.id !== "string") return invalid(db, "cursor is not valid");
+    where.push("(last_activity_at < ? OR (last_activity_at = ? AND id < ?))");
+    binds.push(cursor.at, cursor.at, cursor.id);
+  }
+  const limit = pageLimit(input.limit, 50);
+  const rows = db.exec<ProjectRow>(
+    `SELECT * FROM projects ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
+     ORDER BY last_activity_at DESC, id DESC LIMIT ?`,
+    ...binds,
+    limit + 1,
+  );
+  const page = rows.slice(0, limit).map(compactProject);
+  const last = page[page.length - 1];
+  const next = rows.length > limit && last ? encodeCursor({ at: String(last.last_activity_at), id: String(last.id) }) : null;
+  return { ok: true as const, version: db.version(), projects: page, next_cursor: next };
+}
+
+const HOUR = 3_600_000;
+
+function hoursFrom(input: unknown, fallback: number, max: number): number {
+  return typeof input === "number" && Number.isFinite(input) && input > 0 ? Math.min(input, max) : fallback;
+}
+
+/**
+ * The catch-up read: open blockers, who is active, activity since a time grouped by actor and
+ * project, each actor's own last report against the last time anyone reported on them, and
+ * collector capture health. "Own" means an event written by the actor's own token (or an admin
+ * import), never one a collector wrote on its behalf, so a collector cannot make a silent agent
+ * look live. Every read is bounded by a time window and an index.
+ */
+export function brief(
+  db: Db,
+  actor: Actor,
+  input: { since?: unknown; active_minutes?: unknown; quiet_hours?: unknown; stale_hours?: unknown; blocker_days?: unknown },
+  now = new Date(),
+) {
+  if (denied(actor)) return { ok: false as const, error: "forbidden" as const, version: db.version() };
+  let since: string;
+  if (input.since === undefined) since = new Date(now.getTime() - 24 * HOUR).toISOString();
+  else {
+    const parsed = typeof input.since === "string" ? new Date(input.since) : new Date(Number.NaN);
+    if (Number.isNaN(parsed.getTime())) return invalid(db, "since must be an ISO time");
+    since = parsed.toISOString();
+  }
+  const activeMinutes = hoursFrom(input.active_minutes, 45, 24 * 60);
+  const quietHours = hoursFrom(input.quiet_hours, 6, 24 * 30);
+  const staleHours = Math.max(quietHours, hoursFrom(input.stale_hours, 24, 24 * 90));
+  const blockerDays = hoursFrom(input.blocker_days, 14, 365);
+  const iso = (ms: number) => new Date(ms).toISOString();
+  const nowMs = now.getTime();
+
+  // Open blockers: the newest blocker per actor and project, not superseded, with no later
+  // event from that actor's own token on the same project.
+  const blockerRows = db.exec<Record<string, SqlStorageValue>>(
+    "SELECT * FROM events WHERE type = 'blocker' AND ts >= ? ORDER BY ts DESC LIMIT 200",
+    iso(nowMs - blockerDays * 24 * HOUR),
+  );
+  const seenStreams = new Set<string>();
+  const blockers = [];
+  for (const row of blockerRows) {
+    const stream = `${row.actor}\u0000${row.project ?? ""}`;
+    if (seenStreams.has(stream)) continue;
+    seenStreams.add(stream);
+    if (db.exec("SELECT 1 FROM events WHERE supersedes_id = ? LIMIT 1", String(row.id)).length) continue;
+    const later = row.project === null
+      ? db.exec("SELECT 1 FROM events WHERE own = 1 AND actor = ? AND project IS NULL AND ts > ? LIMIT 1", String(row.actor), String(row.ts))
+      : db.exec("SELECT 1 FROM events WHERE own = 1 AND actor = ? AND project = ? AND ts > ? LIMIT 1", String(row.actor), String(row.project), String(row.ts));
+    if (later.length) continue;
+    blockers.push({ id: row.id, actor: row.actor, project: row.project, summary: row.summary, ts: row.ts, details: row.details ? parseJson(String(row.details), {}) : null });
+  }
+
+  // Activity since `since`, newest first, grouped by actor and project.
+  const recent = db.exec<{ actor: string; project: string | null; type: string; summary: string; ts: string; own: number | null }>(
+    "SELECT actor, project, type, summary, ts, own FROM events WHERE ts >= ? ORDER BY ts DESC LIMIT 2001",
+    since,
+  );
+  const truncated = recent.length > 2000;
+  type Stream = { actor: string; project: string | null; entries: number; own_entries: number; last_type: string; last_summary: string; last_ts: string };
+  const streams = new Map<string, Stream>();
+  for (const row of recent.slice(0, 2000)) {
+    const key = `${row.actor}\u0000${row.project ?? ""}`;
+    let stream = streams.get(key);
+    if (!stream) {
+      stream = { actor: row.actor, project: row.project, entries: 0, own_entries: 0, last_type: row.type, last_summary: snippet(row.summary, 200), last_ts: row.ts };
+      streams.set(key, stream);
+    }
+    stream.entries++;
+    if (row.own === 1) stream.own_entries++;
+  }
+  const activeSince = iso(nowMs - activeMinutes * 60_000);
+  const active = [...streams.values()].filter(
+    (stream) => stream.last_ts >= activeSince && stream.last_type !== "done" && stream.last_type !== "blocker",
+  );
+
+  // Each actor's own last report against the last report about it.
+  const agents = db
+    .exec<{ actor: string; last_seen_at: string; last_own_at: string | null }>(
+      "SELECT actor, last_seen_at, last_own_at FROM actor_activity ORDER BY actor",
+    )
+    .map((row) => {
+      const ownHours = row.last_own_at ? (nowMs - Date.parse(row.last_own_at)) / HOUR : null;
+      const seenHours = (nowMs - Date.parse(row.last_seen_at)) / HOUR;
+      const status = ownHours === null ? "never_reported" : ownHours < quietHours ? "live" : ownHours < staleHours ? "quiet" : "stale";
+      return {
+        actor: row.actor,
+        status,
+        last_own_at: row.last_own_at,
+        last_seen_at: row.last_seen_at,
+        // Others are writing about it while it has not written for itself: its write path may be broken.
+        mute: seenHours < quietHours && (ownHours === null || ownHours >= quietHours),
+      };
+    });
+
+  return {
+    ok: true as const,
+    version: db.version(),
+    now: now.toISOString(),
+    since,
+    blockers,
+    active,
+    streams: [...streams.values()],
+    truncated,
+    agents,
+    capture: db.captureHealth(now),
+  };
+}
+
+/**
+ * Artifacts whose path, note, project, producer, or host contains `q` (case-insensitive), or
+ * whose path matches `q` as a glob when it holds `*` or `?` (case-sensitive). Both go through
+ * the trigram index, which needs three characters in a row to look up; shorter queries are
+ * refused rather than served by a table scan.
+ */
+export function searchArtifacts(db: Db, actor: Actor, input: { q?: unknown; limit?: unknown; cursor?: unknown }) {
+  if (denied(actor)) return { ok: false as const, error: "forbidden" as const, version: db.version() };
+  const q = typeof input.q === "string" ? input.q.trim() : "";
+  const glob = /[*?[]/.test(q);
+  const literal = glob ? q.split(/[*?]|\[[^\]]*\]/).reduce((best, part) => Math.max(best, [...part].length), 0) : [...q].length;
+  if (literal < 3) return invalid(db, glob ? "a glob needs at least 3 plain characters in a row" : "q needs at least 3 characters");
+  const where = [glob ? "t.path GLOB ?" : "artifact_trgm MATCH ?"];
+  const binds: SqlStorageValue[] = [glob ? q : `"${q.replaceAll('"', '""')}"`];
+  if (input.cursor !== undefined) {
+    const cursor = typeof input.cursor === "string" ? decodeCursor(input.cursor) : null;
+    if (!cursor || typeof cursor.r !== "number") return invalid(db, "cursor is not valid");
+    where.push("t.rowid < ?");
+    binds.push(cursor.r);
+  }
+  const limit = pageLimit(input.limit, 50);
+  const rows = db.exec<Record<string, SqlStorageValue>>(
+    `SELECT a.*, t.rowid AS trgm_rowid FROM artifact_trgm t JOIN artifacts a ON a.rowid = t.rowid
+     WHERE ${where.join(" AND ")} ORDER BY t.rowid DESC LIMIT ?`,
+    ...binds,
+    limit + 1,
+  );
+  const page = rows.slice(0, limit);
+  const last = page[page.length - 1];
+  const next = rows.length > limit && last ? encodeCursor({ r: Number(last.trgm_rowid) }) : null;
+  return { ok: true as const, version: db.version(), artifacts: page.map(presentArtifact), next_cursor: next };
 }
 
 export function listEvents(

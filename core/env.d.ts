@@ -4,6 +4,8 @@ declare namespace Cloudflare {
     DUREE_WORKSPACE: string;
     DUREE_ISSUE_PREFIX: string;
     DUREE_STATUSES: string;
+    /** First issue number for new keys. The counter is only ever raised to it, never lowered. */
+    DUREE_ISSUE_START?: string;
     DUREE_BOOTSTRAP_TOKEN?: string;
     DUREE_ALLOW_DEV_AUTH?: string;
     /** "1": every issue must name an existing project. */

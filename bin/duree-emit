@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# duree-emit: record one activity event in a Duree hub. Every event is saved to a local
+# outbox first and sent with its own id as client_txn_id, so a resend never duplicates it.
+# When the hub cannot be reached, the event waits and goes out, oldest first, with the
+# next emit or with `duree-emit --flush`.
+#
+#   duree-emit <type> "<summary>" [--project P] [--status S] [--refs a,b] [--issue KEY]
+#              [--supersedes ID] [--priority high|normal|low]
+#              [--session S] [--harness H] [--label L] [--title T]
+#   duree-emit --flush     send what is waiting
+#   duree-emit --pending   print how many events are waiting
+#
+# Environment:
+#   DUREE_URL          hub base URL, e.g. https://duree.example.workers.dev (required)
+#   DUREE_TOKEN_FILE   file holding the agent token (default ~/.duree/token), or
+#   DUREE_TOKEN        the token itself
+#   DUREE_WORKSPACE    workspace name (optional; the hub's default otherwise)
+#   DUREE_OUTBOX       outbox directory (default ~/.duree/outbox)
+#
+# Exit status: 0 when the event was sent, or saved because the hub was unreachable, busy,
+# or over today's write cap (it will be resent). 1 when it was saved but cannot be sent
+# until something is fixed (no token, token refused), or the hub rejected it. 2 for usage.
+set -euo pipefail
+
+OUTBOX="${DUREE_OUTBOX:-$HOME/.duree/outbox}"
+REJECTED="$OUTBOX/rejected"
+
+die() { printf 'duree-emit: %s\n' "$*" >&2; exit 2; }
+for tool in curl jq; do command -v "$tool" >/dev/null 2>&1 || die "$tool is required"; done
+
+pending() { find "$OUTBOX" -maxdepth 1 -name '*.json' 2>/dev/null | wc -l | tr -d ' '; }
+
+token() {
+  if [ -n "${DUREE_TOKEN:-}" ]; then printf '%s' "$DUREE_TOKEN"; return; fi
+  local file="${DUREE_TOKEN_FILE:-$HOME/.duree/token}"
+  [ -r "$file" ] && tr -d ' \t\r\n' < "$file"
+}
+
+# Send one outbox file. Prints the HTTP status ("000" when nothing answered) and leaves
+# the reply body in the file named by $3. The token goes to curl on stdin, never on its
+# command line. Runs in a subshell when captured, so it sets no variables.
+send() {
+  local file="$1" tok="$2" reply="$3"
+  {
+    printf 'header = "authorization: Bearer %s"\n' "$tok"
+    printf 'header = "content-type: application/json"\n'
+    printf 'header = "user-agent: duree-emit/0.1"\n'
+    [ -n "${DUREE_WORKSPACE:-}" ] && printf 'header = "x-duree-workspace: %s"\n' "$DUREE_WORKSPACE"
+    true
+  } | curl -sS -m 8 -o "$reply" -w '%{http_code}' -K - --data-binary @"$file" \
+        "${DUREE_URL%/}/v1/commit" 2>/dev/null || true
+}
+
+reason() { jq -r '[.error // empty, (.problems // [] | map(.message) | join("; "))] | map(select(. != "")) | join(": ")' "$REPLY_FILE" 2>/dev/null || true; }
+
+# Send everything waiting, oldest first. Stops at the first answer that a later try may
+# change (unreachable, 5xx, 429, 401/403) so order is kept. Returns: 0 all sent,
+# 3 stopped for a passing reason, 4 stopped for a reason someone must fix.
+STOP_REASON=""
+flush() {
+  local tok status file
+  tok="$(token || true)"
+  if [ -z "$tok" ]; then STOP_REASON="no token (set DUREE_TOKEN_FILE or DUREE_TOKEN)"; return 4; fi
+  [ -n "${DUREE_URL:-}" ] || { STOP_REASON="DUREE_URL is not set"; return 4; }
+  REPLY_FILE="$(mktemp "${TMPDIR:-/tmp}/duree-emit.XXXXXX")"
+  while IFS= read -r file; do
+    [ -f "$file" ] || continue                       # another emit already sent it
+    : > "$REPLY_FILE"
+    status="$(send "$file" "$tok" "$REPLY_FILE")"
+    case "$status" in
+      200)
+        rm -f "$file" ;;
+      401|403)
+        STOP_REASON="token refused ($status)"; rm -f "$REPLY_FILE"; return 4 ;;
+      429)
+        STOP_REASON="over today's write cap; resets $(jq -r '.quota.resets_at // "at 00:00 UTC"' "$REPLY_FILE" 2>/dev/null)"
+        rm -f "$REPLY_FILE"; return 3 ;;
+      4??)
+        mkdir -p "$REJECTED"
+        reason > "$REJECTED/$(basename "$file" .json).reason"
+        mv -f "$file" "$REJECTED/"
+        printf 'duree-emit: rejected %s: %s\n' "$(basename "$file")" "$(cat "$REJECTED/$(basename "$file" .json).reason")" >&2 ;;
+      *)
+        STOP_REASON="hub unreachable or failing (HTTP $status)"; rm -f "$REPLY_FILE"; return 3 ;;
+    esac
+  done < <(find "$OUTBOX" -maxdepth 1 -name '*.json' 2>/dev/null | sort)
+  rm -f "$REPLY_FILE"
+  return 0
+}
+
+case "${1:-}" in
+  --pending) pending; exit 0 ;;
+  --flush)
+    mkdir -p "$OUTBOX"
+    rc=0; flush || rc=$?
+    left="$(pending)"
+    if [ "$rc" -eq 0 ]; then printf 'duree-emit: outbox empty\n'; exit 0; fi
+    printf 'duree-emit: %s waiting: %s\n' "$left" "$STOP_REASON" >&2
+    [ "$rc" -eq 4 ] && exit 1 || exit 0 ;;
+  ""|-h|--help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+esac
+
+TYPE="$1"; shift
+SUMMARY="${1:-}"; [ $# -gt 0 ] && shift
+[ -n "$SUMMARY" ] || die "summary is required"
+PROJECT=""; STATUS=""; REFS=""; ISSUE=""; SUPERSEDES=""
+PRIORITY=""; SESSION=""; HARNESS=""; LABEL=""; TITLE=""
+while [ $# -gt 0 ]; do
+  [ $# -ge 2 ] || die "$1 needs a value"
+  case "$1" in
+    --project) PROJECT="$2" ;; --status) STATUS="$2" ;; --refs) REFS="$2" ;;
+    --issue) ISSUE="$2" ;; --supersedes) SUPERSEDES="$2" ;; --priority) PRIORITY="$2" ;;
+    --session) SESSION="$2" ;; --harness) HARNESS="$2" ;; --label) LABEL="$2" ;; --title) TITLE="$2" ;;
+    *) die "unknown option $1" ;;
+  esac
+  shift 2
+done
+
+STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+ID="emit-$STAMP-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
+TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+mkdir -p "$OUTBOX"; chmod 700 "$OUTBOX" 2>/dev/null || true
+
+jq -n --arg id "$ID" --arg type "$TYPE" --arg summary "$SUMMARY" --arg ts "$TS" \
+  --arg project "$PROJECT" --arg status "$STATUS" --arg refs "$REFS" --arg issue "$ISSUE" \
+  --arg supersedes "$SUPERSEDES" --arg priority "$PRIORITY" --arg session "$SESSION" \
+  --arg harness "$HARNESS" --arg label "$LABEL" --arg title "$TITLE" '
+  def opt($k; $v): if $v == "" then {} else {($k): $v} end;
+  ({priority: $priority, session: $session, harness: $harness, label: $label, title: $title}
+     | with_entries(select(.value != ""))) as $details
+  | {client_txn_id: $id, changes: [
+      {op: "event.append", id: $id, type: $type, summary: $summary, ts: $ts}
+      + opt("project"; $project) + opt("status"; $status) + opt("issue"; $issue)
+      + opt("supersedes"; $supersedes)
+      + (if $refs == "" then {} else {refs: ($refs | split(",") | map(select(. != "")))} end)
+      + (if ($details | length) == 0 then {} else {details: $details} end)
+    ]}' > "$OUTBOX/.$ID.tmp"
+mv "$OUTBOX/.$ID.tmp" "$OUTBOX/$ID.json"
+
+rc=0; flush || rc=$?
+if [ ! -f "$OUTBOX/$ID.json" ] && [ ! -f "$REJECTED/$ID.json" ]; then
+  printf '  ✓ duree [%s]%s %s\n' "$TYPE" "${PROJECT:+ $PROJECT —}" "$SUMMARY"
+  exit 0
+fi
+if [ -f "$REJECTED/$ID.json" ]; then
+  printf '  ✗ duree rejected [%s] %s: %s\n' "$TYPE" "$SUMMARY" "$(cat "$REJECTED/$ID.reason" 2>/dev/null)" >&2
+  exit 1
+fi
+printf '  … duree saved, not sent (%s waiting): %s\n' "$(pending)" "$STOP_REASON" >&2
+[ "$rc" -eq 4 ] && exit 1 || exit 0

@@ -131,6 +131,7 @@ export function renderWrangler(loaded: LoadedConfig): string {
     vars: {
       DUREE_WORKSPACE: config.workspace.default,
       DUREE_ISSUE_PREFIX: config.workspace.issue_prefix,
+      DUREE_ISSUE_START: String(config.workspace.issue_start),
       DUREE_STATUSES: config.workspace.statuses.join(","),
       DUREE_REQUIRE_PROJECT: config.workspace.require_project ? "1" : "0",
       DUREE_DAILY_CAP: String(config.writes.daily_cap),

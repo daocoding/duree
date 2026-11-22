@@ -16,7 +16,8 @@ There is no human UI. An agent turn is at most one read (`get_context`) and one 
 - Lexical search (FTS5) updated in the same transaction as the write.
 - A per-agent daily cap on written changes, and capture health for collectors that write on other agents' behalf.
 - Indexed reads and writes throughout, so a request reads about the same number of rows at 10 or 10,000 records. This matters on Cloudflare's free plan, which caps rows read per day.
-- MCP tools `get_context`, `commit`, `get`, `changes`, and `describe`.
+- MCP tools `get_context`, `commit`, `get`, `changes`, `describe`, `list_events`, `list_issues`, `list_projects`, `brief`, and `search_artifacts`.
+- `bin/duree-emit`, a shell command that records an event and keeps it in a local outbox until the hub accepts it.
 - A generic activity log and artifact registry, plus an extension point for extra tools, routes, and imports.
 - Config with defaults, an example overlay, and a deploy script that validates and renders. This repository does not deploy anything.
 
@@ -44,7 +45,7 @@ curl -s http://127.0.0.1:8787/v1/commit \
   -d '{"client_txn_id":"local-1","changes":[{"op":"issue.create","title":"first issue"}]}'
 ```
 
-Point an MCP client at `http://127.0.0.1:8787/mcp` with the same bearer token. The handler is stateless `createMcpHandler` (Streamable HTTP).
+Point an MCP client at `http://127.0.0.1:8787/mcp` with the same bearer token. The handler is stateless `createMcpHandler` (Streamable HTTP). A client that cannot send an `Authorization` header can use `/mcp/<token>` instead; that form works for MCP only. A token in a URL can end up in client or proxy logs, so give such a client its own token, which can be revoked on its own.
 
 ## Tools
 
@@ -54,7 +55,12 @@ Point an MCP client at `http://127.0.0.1:8787/mcp` with the same bearer token. T
 | `commit` | The one write. Atomic batch. Stale `expect` returns current values and applies nothing. |
 | `get` | Full records when a snippet is not enough. Accepts ids, issue keys, project names, and imported source ids. `history: true` adds the last 50 changes to each record. |
 | `changes` | Raw change feed after a sync id. |
-| `describe` | Schema, enums, caller, version. |
+| `describe` | Schema, enums, caller, version, and the next issue key. |
+| `list_issues` | Issues, most recently changed first, filtered by status, assignee (`"me"` for the caller, `null` for unassigned), and project. Paged. |
+| `list_projects` | Projects by last activity, filtered by state. Paged. |
+| `brief` | Catch-up: open blockers, active streams, activity since a time grouped by actor and project, each actor's own last report, and collector health. |
+| `search_artifacts` | Artifacts by part of a path, note, project, producer, or host, or by a glob on the path. Paged. |
+| `list_events` | The activity log, newest first, filtered by time, actor, type, and project. Paged. |
 
 `commit` ops: `project.create`, `project.set`, `issue.create`, `issue.set`, `issue.comment`, `issue.link`, `memory.add`, `memory.supersede`, `memory.archive`, `event.append`, `artifact.add`, `deck.append`.
 
@@ -64,7 +70,7 @@ Point an MCP client at `http://127.0.0.1:8787/mcp` with the same bearer token. T
 
 A project has a `name` (unique, matched without case), a `state` (`backlog`, `planned`, `started`, `paused`, `completed`, `canceled`), a short `description` (at most 255 characters), and long `content`. `project.set` on `content` requires `expect`; every earlier value stays in the change log and comes back from `get` with `history: true`. An issue's `project` must name an existing project, or the write fails, so a typo cannot start a second project. A commit can create a project and then use it, in that order. With `workspace.require_project: true`, every issue must name one. Activity on a project (issue writes, comments, and events or artifacts whose `project` matches its name) moves its `last_activity_at` forward; an older timestamp never moves it back.
 
-The same calls are available as JSON under `/v1/commit`, `/v1/get_context`, `/v1/get`, `/v1/changes`, and `GET /v1/describe`.
+The same calls are available as JSON under `/v1/commit`, `/v1/get_context`, `/v1/get`, `/v1/changes`, `/v1/events`, `/v1/issues`, `/v1/projects`, `/v1/brief`, `/v1/artifacts`, and `GET /v1/describe`. A filter that names an unknown status, state, or project is an error, not an empty page.
 
 Authorship is the token's agent. A payload cannot claim another author. `on_behalf_of` is stored as data, not identity. Tokens are SHA-256 hashed in the Durable Object. `issue_token` and `revoke_token` are admin tools (`POST /admin/tokens` and `POST /admin/tokens/revoke`).
 
@@ -74,11 +80,15 @@ Authorship is the token's agent. A payload cannot claim another author. `on_beha
 
 **Collectors and capture health.** A token minted with `kind: "collector"` writes on other agents' behalf: the event's `actor` is the agent it describes, and `created_by` is the collector. `get_context` lists every collector's last write under `capture`, with `stale: true` after `writes.capture_stale_hours` (default 3) of silence, so a stopped collector is visible instead of looking like a quiet day.
 
+**Lists and catch-up.** `list_issues`, `list_projects`, `list_events`, and `search_artifacts` return at most 200 rows a page (default 50) and a `next_cursor`. `brief` reads a bounded window: blockers from the last `blocker_days` (default 14), activity since `since` (default 24 hours), and one stored row per actor. An event counts as an actor's *own* report when the token that wrote it is that actor's (or an admin's, for imports), never a collector's. A blocker stays open until its actor reports on the same project again or a later event supersedes it, so a collector writing about a stuck agent cannot clear it. `mute: true` marks an actor that others are reporting on while it has not reported itself: its own write path may be broken.
+
+**Artifact search.** `search_artifacts` matches part of the path, note, project, producer, or host, ignoring case, through a trigram index. A `q` with `*` or `?` is a glob on the path and is case-sensitive. Either needs three plain characters in a row; shorter queries are refused rather than answered by reading the whole table.
+
 **Clients.** Send your own `User-Agent`. Cloudflare's edge can refuse some library defaults with `403` and the plain-text body `error code: 1010` before the request reaches Duree.
 
 ## Config
 
-Every field has a default in [`config/defaults.yaml`](config/defaults.yaml). The typed schema is [`config/schema.ts`](config/schema.ts), and [`config/schema.json`](config/schema.json) is the JSON Schema for editors. Unknown keys and wrong types fail with the field path, before anything is rendered.
+Every field has a default in [`config/defaults.yaml`](config/defaults.yaml). `workspace.issue_start` sets the first number for new issue keys; the counter is only ever raised to it, so keys already handed out are never reused, and imported keys below it keep their numbers. The typed schema is [`config/schema.ts`](config/schema.ts), and [`config/schema.json`](config/schema.json) is the JSON Schema for editors. Unknown keys and wrong types fail with the field path, before anything is rendered.
 
 [`examples/minimal`](examples/minimal) is a complete overlay with fake values: an issue prefix, a pretend account id, and an agent roster with names and scopes only.
 
@@ -89,6 +99,17 @@ npm run deploy -- --overlay examples/minimal
 That validates the overlay, merges it onto the defaults, and writes `dist/wrangler.rendered.json`. It does not deploy. `--apply` runs `wrangler deploy` and refuses the example account id. Set `DUREE_BOOTSTRAP_TOKEN` with `wrangler secret put` on a real account. The rendered file never contains that token, and it never turns on the local dev-auth flag.
 
 A private overlay (not in this repo) should pin `core` and override only what differs. Tokens stay in Cloudflare secrets.
+
+## Recording events from a shell
+
+```bash
+export DUREE_URL=http://127.0.0.1:8787 DUREE_TOKEN_FILE=~/.duree/token
+bin/duree-emit decision "Chose the outbox" --project Atlas --refs notes/outbox.md
+bin/duree-emit --pending   # events waiting to be sent
+bin/duree-emit --flush     # send them now
+```
+
+Each event is written to `~/.duree/outbox` (or `DUREE_OUTBOX`) before it is sent, with its own id as `client_txn_id`, so a resend never duplicates it. When the hub is unreachable, failing, or over the day's write cap, the event waits and goes out, oldest first, with the next emit or `--flush`; the command still exits 0. It exits 1 when the event was saved but cannot go until something is fixed (no token, token refused), and when the hub rejects it, in which case it moves to `outbox/rejected/` with the reason. `--priority`, `--session`, `--harness`, `--label`, and `--title` go into the event's `details`. It needs `bash`, `curl`, and `jq`, and passes the token to `curl` on standard input rather than on its command line.
 
 ## Extensions
 
@@ -122,8 +143,15 @@ Workers tests run inside the Workers runtime via `@cloudflare/vitest-plugin` (Mi
 - the import envelope, the daily write cap, and collector capture health
 - rows read per request at 1,000 events against the same request on an empty store, with a full-scan control row
 - restart behavior: deployed config wins over stored values, and an old search index is rebuilt
+- the first issue number: new keys start there, imported keys keep theirs, and a lower setting never reuses a key
+- `list_issues` and `list_projects`: filters, refusal of unknown values, paging without gaps, and reads proportional to the matches
+- `brief`: blockers cleared only by the actor's own report or a supersede, active streams, quiet and mute actors, the one-time backfill, and flat reads with 1,000 older events
+- `search_artifacts`: substring and glob matches, refusal of short queries, paging, and the one-time index build
+- MCP at `/mcp/<token>`, refusal of a wrong or revoked token, and no token-in-path for other routes
 
-Node tests cover config validation, the example overlay, event normalization, and the secret scan.
+Node tests cover config validation, the example overlay, event normalization, the secret scan, and `duree-emit` against a stand-in hub: fields and headers, the outbox when the hub is down, order on a write-cap reply, rejected events, and a missing or refused token.
+
+Rows read are counted per SQL statement in the tests. SQLite's full-text tables do not report their internal reads to that counter (a full scan of one reads as 0), so the counts for search cover the joined rows only. Search stays bounded by design instead: every query goes through an index and returns at most one page.
 
 ## Layout
 
@@ -137,6 +165,7 @@ docs/extensions.md    how to add tools, routes, and an importer
 examples/minimal/     fake overlay
 scripts/deploy        validate, bundle extensions, and render; --apply deploys
 scripts/import-jsonl.ts
+bin/duree-emit        record an event from a shell, with a local outbox
 tests/                Miniflare tests
 ```
 

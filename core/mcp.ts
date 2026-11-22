@@ -100,6 +100,62 @@ export function buildMcpServer(store: Store, actor: Actor): McpServer {
   );
 
   server.registerTool(
+    "list_issues",
+    {
+      description: "Issues, most recently changed first. Filter by status (a list), assignee (a name, \"me\" for the caller, or null for unassigned), and project (name or id). An unknown status or project is an error. Default page 50, at most 200; pass next_cursor for the next page.",
+      inputSchema: z.object({
+        status: z.array(z.string()).optional(),
+        assignee: z.string().nullable().optional(),
+        project: z.string().optional(),
+        limit: z.number().optional(),
+        cursor: z.string().optional(),
+      }),
+    },
+    async (args) => toolText(store.listIssues(actor, args)),
+  );
+
+  server.registerTool(
+    "list_projects",
+    {
+      description: "Projects by last activity, newest first, optionally filtered by state (a list). Default page 50, at most 200; pass next_cursor for the next page.",
+      inputSchema: z.object({
+        state: z.array(z.string()).optional(),
+        limit: z.number().optional(),
+        cursor: z.string().optional(),
+      }),
+    },
+    async (args) => toolText(store.listProjects(actor, args)),
+  );
+
+  server.registerTool(
+    "brief",
+    {
+      description: "Catch-up in one call: open blockers (an actor's newest blocker on a project, until that actor reports on the project again), active streams (last active_minutes, default 45, last entry not done or blocker), activity since `since` (default 24 hours) grouped by actor and project, each actor's last own report against the last report about it (mute = others report on it while it is silent), and collector capture health.",
+      inputSchema: z.object({
+        since: z.string().optional(),
+        active_minutes: z.number().optional(),
+        quiet_hours: z.number().optional(),
+        stale_hours: z.number().optional(),
+        blocker_days: z.number().optional(),
+      }),
+    },
+    async (args) => toolText(store.brief(actor, args)),
+  );
+
+  server.registerTool(
+    "search_artifacts",
+    {
+      description: "Artifacts (files and URLs agents produced), newest first. q matches part of the path, note, project, producer, or host, ignoring case. A q with * or ? is a glob on the path, case-sensitive. q needs 3 characters in a row. Default page 50, at most 200; pass next_cursor for the next page.",
+      inputSchema: z.object({
+        q: z.string(),
+        limit: z.number().optional(),
+        cursor: z.string().optional(),
+      }),
+    },
+    async (args) => toolText(store.searchArtifacts(actor, args)),
+  );
+
+  server.registerTool(
     "describe",
     {
       description: "Schema, enums, ops, caller identity, and the current version.",

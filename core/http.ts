@@ -40,7 +40,7 @@ export async function handleHttp(store: Store, actor: Actor, request: Request): 
   if (request.method === "GET" && path === "/v1/describe") return json(store.describe(actor));
 
   if (request.method === "POST") {
-    const known = path === "/v1/commit" || path === "/v1/get_context" || path === "/v1/get" || path === "/v1/changes" || path === "/v1/events" || path === "/v1/import" || path === "/admin/tokens" || path === "/admin/tokens/revoke" || path === "/admin/agents/cap";
+    const known = path === "/v1/commit" || path === "/v1/get_context" || path === "/v1/get" || path === "/v1/changes" || path === "/v1/events" || path === "/v1/issues" || path === "/v1/projects" || path === "/v1/brief" || path === "/v1/artifacts" || path === "/v1/import" || path === "/admin/tokens" || path === "/admin/tokens/revoke" || path === "/admin/agents/cap";
     if (known) {
       const parsedBody = await readBody(request);
       if (!parsedBody.ok) return parsedBody.response;
@@ -65,6 +65,14 @@ export async function handleHttp(store: Store, actor: Actor, request: Request): 
           limit: typeof record.limit === "number" ? record.limit : undefined,
           cursor: typeof record.cursor === "string" ? record.cursor : undefined,
         }));
+      }
+      if (path === "/v1/issues" || path === "/v1/projects" || path === "/v1/brief" || path === "/v1/artifacts") {
+        const result =
+          path === "/v1/issues" ? store.listIssues(actor, record)
+          : path === "/v1/projects" ? store.listProjects(actor, record)
+          : path === "/v1/brief" ? store.brief(actor, record)
+          : store.searchArtifacts(actor, record);
+        return json(result, result.ok ? 200 : statusFor(result.error));
       }
       if (path === "/v1/import") {
         const result = store.importRecords(actor, {

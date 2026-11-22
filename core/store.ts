@@ -3,7 +3,7 @@ import { commit } from "./commit";
 import { Db } from "./db";
 import { randomToken, sha256Hex } from "./hash";
 import { buildImportCommits } from "./import/jsonl";
-import { changes, describe, getContext, getRecords, listEvents } from "./query";
+import { brief, changes, describe, getContext, getRecords, listEvents, listIssues, listProjects, searchArtifacts } from "./query";
 import type { Actor, CommitResult } from "./types";
 import { AGENT_KINDS } from "./types";
 
@@ -63,6 +63,22 @@ export class Store {
 
   describe(actor: Actor) {
     return describe(this.db, actor);
+  }
+
+  listIssues(actor: Actor, input: Record<string, unknown>) {
+    return listIssues(this.db, actor, input);
+  }
+
+  listProjects(actor: Actor, input: Record<string, unknown>) {
+    return listProjects(this.db, actor, input);
+  }
+
+  brief(actor: Actor, input: Record<string, unknown>) {
+    return brief(this.db, actor, input);
+  }
+
+  searchArtifacts(actor: Actor, input: Record<string, unknown>) {
+    return searchArtifacts(this.db, actor, input);
   }
 
   /** Split generic rows into idempotent commits. A repeated client_txn_id replays. */

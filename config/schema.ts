@@ -10,6 +10,7 @@ export const configSchema = z
       .object({
         default: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/),
         issue_prefix: z.string().regex(/^[A-Z][A-Z0-9]{1,7}$/),
+        issue_start: z.number().int().positive(),
         statuses,
         require_project: z.boolean(),
       })

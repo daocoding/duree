@@ -3,6 +3,7 @@ version: 1
 workspace:
   default: main
   issue_prefix: HUB
+  issue_start: 1
   statuses: [todo, in_progress, in_review, done, canceled]
   require_project: false
 writes:

@@ -31,20 +31,24 @@ export class Workspace extends DurableObject<Cloudflare.Env> {
       return Response.json({ ok: true, service: "duree", version: "0.1.0" });
     }
 
+    // MCP also accepts the token as the last path segment, `/mcp/<token>`, for clients that
+    // cannot send an Authorization header. Everything else takes the header only.
+    const pathToken = /^\/mcp\/([^/]+)\/?$/.exec(url.pathname)?.[1];
     const header = request.headers.get("authorization") ?? "";
-    const match = /^Bearer\s+(\S+)$/i.exec(header);
-    if (!match?.[1]) return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
-    const actor = await this.store.actorFromToken(match[1]);
+    const token = pathToken ?? /^Bearer\s+(\S+)$/i.exec(header)?.[1];
+    if (!token) return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
+    const actor = await this.store.actorFromToken(token);
     if (!actor) return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
 
     try {
-      if (url.pathname === "/mcp") {
+      if (url.pathname === "/mcp" || pathToken) {
         const handler = createMcpHandler(() => buildMcpServer(this.store, actor), {
           route: "/mcp",
           responseMode: "json",
           allowedOriginHostnames: "*",
         });
-        return await handler(request, this.env, EXECUTION);
+        const mcpRequest = pathToken ? new Request(new URL(`/mcp${url.search}`, url), request) : request;
+        return await handler(mcpRequest, this.env, EXECUTION);
       }
       return await handleHttp(this.store, actor, request);
     } catch (error) {

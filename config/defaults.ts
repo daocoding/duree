@@ -4,6 +4,8 @@ export const DEFAULTS = {
   workspace: {
     default: "main",
     issue_prefix: "HUB",
+    /** First issue number. New keys never go below it; imported keys may. */
+    issue_start: 1,
     statuses: ["todo", "in_progress", "in_review", "done", "canceled"],
     require_project: false,
   },

@@ -171,6 +171,15 @@ const SCHEMA = [
     title,
     text
   )`,
+  // Part-of-name and wildcard search over artifacts. Trigram rows share the artifact's rowid.
+  `CREATE VIRTUAL TABLE IF NOT EXISTS artifact_trgm USING fts5(
+    path,
+    note,
+    project,
+    producer,
+    host,
+    tokenize = 'trigram'
+  )`,
   `CREATE INDEX IF NOT EXISTS events_ts ON events(ts)`,
   `CREATE INDEX IF NOT EXISTS events_actor_ts ON events(actor, ts)`,
   `CREATE INDEX IF NOT EXISTS events_type ON events(type)`,
@@ -187,6 +196,21 @@ const SCHEMA = [
   `CREATE INDEX IF NOT EXISTS issue_links_to ON issue_links(to_id)`,
   `CREATE INDEX IF NOT EXISTS deck_entries_deck ON deck_entries(deck_id, ordinal)`,
   `CREATE INDEX IF NOT EXISTS issues_project ON issues(project, status)`,
+  `CREATE INDEX IF NOT EXISTS issues_assignee ON issues(assignee, status)`,
+  `CREATE INDEX IF NOT EXISTS projects_activity ON projects(last_activity_at)`,
+  `CREATE INDEX IF NOT EXISTS events_type_ts ON events(type, ts)`,
+  // One row per actor named on an event: when anyone last reported on it, and when it last
+  // reported itself. Kept at write time so a status read never scans the event log.
+  `CREATE TABLE IF NOT EXISTS actor_activity (
+    actor TEXT PRIMARY KEY,
+    last_seen_at TEXT NOT NULL,
+    last_own_at TEXT
+  )`,
+];
+
+/** Added after their tables, so they run after ensureColumn. */
+const LATE_INDEXES = [
+  `CREATE INDEX IF NOT EXISTS events_own ON events(actor, project, ts) WHERE own = 1`,
 ];
 
 export type SqlRow = Record<string, SqlStorageValue>;
@@ -209,6 +233,8 @@ export class Db {
     this.ensureColumn("agents", "usage_day", "TEXT");
     this.ensureColumn("agents", "usage_count", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("agents", "last_write_at", "TEXT");
+    this.ensureColumn("events", "own", "INTEGER");
+    for (const statement of LATE_INDEXES) this.storage.sql.exec(statement);
     this.insertMeta("schema_version", String(SCHEMA_VERSION));
     this.insertMeta("last_sync_id", "0");
     this.insertMeta("index_version", "0");
@@ -220,7 +246,50 @@ export class Db {
     this.syncMeta("issue_prefix", this.env.DUREE_ISSUE_PREFIX, "HUB");
     this.syncMeta("statuses", this.env.DUREE_STATUSES, "todo,in_progress,in_review,done,canceled");
     this.syncMeta("require_project", this.env.DUREE_REQUIRE_PROJECT, "0");
+    // New keys start at the configured number. Raising only: lowering it would hand out keys
+    // that already exist, and keys imported below it keep their numbers.
+    const start = Number(this.env.DUREE_ISSUE_START ?? "1");
+    if (Number.isInteger(start) && start > 1) this.bumpIssueSeq(start - 1);
     this.linkSearchRowids();
+    this.linkArtifactTrigrams();
+    this.backfillActorActivity();
+  }
+
+  /**
+   * An event is the actor's own report when the writing token is not a collector and either
+   * is that actor or is an admin (imports carry the original author). Events written before
+   * this column existed are marked once, and the per-actor table is built from them once.
+   */
+  private backfillActorActivity(): void {
+    if (this.meta("actor_activity") === "1") return;
+    this.storage.sql.exec(
+      `UPDATE events SET own = CASE WHEN EXISTS (
+         SELECT 1 FROM agents a WHERE a.id = events.created_by AND a.kind != 'collector'
+           AND (a.name = events.actor OR a.kind = 'admin' OR a.scopes LIKE '%"admin"%')
+       ) THEN 1 ELSE 0 END
+       WHERE own IS NULL`,
+    );
+    this.storage.sql.exec(
+      `INSERT OR REPLACE INTO actor_activity(actor, last_seen_at, last_own_at)
+       SELECT actor, max(ts), max(CASE WHEN own = 1 THEN ts END) FROM events GROUP BY actor`,
+    );
+    this.setMeta("actor_activity", "1");
+  }
+
+  /** Record that `actor` was reported on at `ts`, by itself when `own`. Older times never move it back. */
+  noteActorActivity(actor: string, ts: string, own: boolean): void {
+    this.storage.sql.exec(
+      `INSERT INTO actor_activity(actor, last_seen_at, last_own_at) VALUES (?, ?, ?)
+       ON CONFLICT(actor) DO UPDATE SET
+         last_seen_at = MAX(last_seen_at, excluded.last_seen_at),
+         last_own_at = CASE
+           WHEN excluded.last_own_at IS NULL THEN last_own_at
+           WHEN last_own_at IS NULL OR excluded.last_own_at > last_own_at THEN excluded.last_own_at
+           ELSE last_own_at END`,
+      actor,
+      ts,
+      own ? ts : null,
+    );
   }
 
   private syncMeta(key: string, configured: string | undefined, fallback: string): void {
@@ -245,6 +314,24 @@ export class Db {
        SELECT rowid, doc_id, entity, entity_id, title, text FROM search_docs`,
     );
     this.setMeta("search_rowids", "1");
+  }
+
+  /** Artifacts written before the trigram index existed are added to it once. */
+  private linkArtifactTrigrams(): void {
+    if (this.meta("artifact_trigrams") === "1") return;
+    this.storage.sql.exec("DELETE FROM artifact_trgm");
+    this.storage.sql.exec(
+      `INSERT INTO artifact_trgm(rowid, path, note, project, producer, host)
+       SELECT rowid, path, COALESCE(note, ''), COALESCE(project, ''), producer, COALESCE(host, '') FROM artifacts`,
+    );
+    this.setMeta("artifact_trigrams", "1");
+  }
+
+  indexArtifactTrigrams(rowid: number, row: { path: string; note: string | null; project: string | null; producer: string; host: string | null }): void {
+    this.storage.sql.exec(
+      "INSERT INTO artifact_trgm(rowid, path, note, project, producer, host) VALUES (?, ?, ?, ?, ?, ?)",
+      rowid, row.path, row.note ?? "", row.project ?? "", row.producer, row.host ?? "",
+    );
   }
 
   noteWorkspace(name: string): void {
@@ -345,6 +432,11 @@ export class Db {
   bumpIssueSeq(number: number): void {
     const current = Number(this.meta("issue_seq") ?? "0");
     if (number > current) this.setMeta("issue_seq", String(number));
+  }
+
+  /** The key the next issue.create will get, without taking it. */
+  peekIssueKey(): string {
+    return `${this.issuePrefix()}-${Number(this.meta("issue_seq") ?? "0") + 1}`;
   }
 
   nextIssueKey(): string {

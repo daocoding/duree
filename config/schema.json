@@ -11,10 +11,11 @@
     "workspace": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["default", "issue_prefix", "statuses", "require_project"],
+      "required": ["default", "issue_prefix", "issue_start", "statuses", "require_project"],
       "properties": {
         "default": { "type": "string" },
         "issue_prefix": { "type": "string", "pattern": "^[A-Z][A-Z0-9]{1,7}$" },
+        "issue_start": { "type": "integer", "minimum": 1 },
         "statuses": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } },
         "require_project": { "type": "boolean" }
       }

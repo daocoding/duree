@@ -795,14 +795,17 @@ function prepareEvent(db: Db, actor: Actor, raw: Op, index: number) {
       op,
       apply(syncId: number, commitId: string) {
         const id = db.nextId("evt");
+        // The actor's own report, or a report about it (a collector, or another agent naming it).
+        const own = actor.kind !== "collector" && (event.actor === actor.name || hasScope(actor, "admin"));
         db.exec(
           `INSERT INTO events(id, source_id, ts, actor, type, summary, status, project, refs, issue_id, issue_key,
-             supersedes_source, supersedes_id, details, sync_id, created_by)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
+             supersedes_source, supersedes_id, details, sync_id, created_by, own)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
           id, event.source_id, event.ts, event.actor, event.type, event.summary, event.status, event.project,
           JSON.stringify(event.refs), link.issue_id, link.issue_key, event.supersedes_source, event.details,
-          syncId, actor.id,
+          syncId, actor.id, own ? 1 : 0,
         );
+        db.noteActorActivity(event.actor, event.ts, own);
         db.linkSupersedes(id, event.source_id, event.supersedes_source);
         db.indexDoc({
           entity: "event", entity_id: id, title: event.summary.slice(0, 180),
@@ -837,12 +840,13 @@ function prepareArtifact(db: Db, actor: Actor, raw: Op, index: number) {
       op,
       apply(syncId: number, commitId: string) {
         const id = db.nextId("art");
-        db.exec(
+        const inserted = db.exec<{ rid: number }>(
           `INSERT INTO artifacts(id, source_id, path, host, producer, project, ts, kind, note, details, sync_id, created_by)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING rowid AS rid`,
           id, artifact.source_id, artifact.path, artifact.host, artifact.producer, artifact.project,
           artifact.ts, artifact.kind, artifact.note, artifact.details, syncId, actor.id,
-        );
+        )[0]!;
+        db.indexArtifactTrigrams(inserted.rid, artifact);
         db.indexDoc({
           entity: "artifact", entity_id: id, title: artifact.path,
           text: `${artifact.path}\n${artifact.note ?? ""} ${artifact.kind ?? ""} ${artifact.project ?? ""}\n${artifact.details ?? ""}`,
