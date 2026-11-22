@@ -1,8 +1,16 @@
 import { hasScope } from "./auth";
 import { deckPlaceholder } from "./deck/placeholder";
-import { Db, parseJson } from "./db";
+import { Db, parseJson, type ProjectRow } from "./db";
 import type { Actor, CommitResult, Conflict, Problem } from "./types";
-import { GUARDED_ISSUE_FIELDS, ISSUE_FIELDS, LINK_TYPES, MEMORY_SCOPES } from "./types";
+import {
+  GUARDED_ISSUE_FIELDS,
+  GUARDED_PROJECT_FIELDS,
+  ISSUE_FIELDS,
+  LINK_TYPES,
+  MEMORY_SCOPES,
+  PROJECT_FIELDS,
+  PROJECT_STATES,
+} from "./types";
 import { normalizeArtifact, normalizeEvent } from "./records";
 
 interface IssueRow {
@@ -22,6 +30,23 @@ interface IssueRow {
   field_versions: string;
   field_writers: string;
   deleted: number;
+}
+
+const MAX_PROJECT_NAME = 120;
+const MAX_PROJECT_DESCRIPTION = 255;
+const MAX_PROJECT_CONTENT = 200_000;
+
+/** Facts one commit has declared so far, so a later change can use what an earlier one creates. */
+interface CommitContext {
+  newProjects: Set<string>;
+}
+
+/** Original author and time for a record copied from another system. Admin only. */
+interface Imported {
+  author: string;
+  at: string;
+  updated_at: string;
+  key: string | null;
 }
 
 interface MemoryRow {
@@ -94,12 +119,13 @@ export function commit(db: Db, actor: Actor, input: unknown): CommitResult {
     const problems: Problem[] = [];
     const conflicts: Conflict[] = [];
     const prepared: Prepared[] = [];
+    const ctx: CommitContext = { newProjects: new Set() };
     changes.forEach((raw: unknown, index: number) => {
       if (!isRecord(raw) || typeof raw.op !== "string") {
         problems.push(problem(index, "?", "each change needs an op"));
         return;
       }
-      const outcome = prepare(db, actor, raw, index, deckId);
+      const outcome = prepare(db, actor, raw, index, deckId, ctx);
       if (outcome.problem) problems.push(outcome.problem);
       if (outcome.conflict) conflicts.push(outcome.conflict);
       if (outcome.prepared) prepared.push(outcome.prepared);
@@ -107,7 +133,10 @@ export function commit(db: Db, actor: Actor, input: unknown): CommitResult {
     const current = db.version();
     if (problems.length > 0) {
       const forbidden = problems.every(
-        (item) => item.message.startsWith("missing scope") || item.message.startsWith("private memory"),
+        (item) =>
+          item.message.startsWith("missing scope") ||
+          item.message.startsWith("private memory") ||
+          item.message.startsWith("import needs"),
       );
       return {
         ok: false as const,
@@ -121,6 +150,20 @@ export function commit(db: Db, actor: Actor, input: unknown): CommitResult {
     }
 
     const writers = prepared.filter((item) => !item.deduped);
+    if (writers.length > 0) {
+      const over = db.chargeQuota(actor.id, writers.length);
+      if (over) {
+        return {
+          ok: false as const,
+          error: "quota" as const,
+          version: current,
+          quota: over,
+          problems: [{
+            message: `daily write cap reached: ${over.used} of ${over.cap} changes used today; nothing was written; resend the same commit after ${over.resets_at}`,
+          }],
+        };
+      }
+    }
     const commitId = db.nextId("c");
     const created: Record<string, string> = {};
     const applied: Array<{ op: string; id: string; sync_id: number }> = [];
@@ -177,6 +220,7 @@ function prepare(
   raw: Op,
   index: number,
   deckId: string | undefined,
+  ctx: CommitContext,
 ): { problem?: Problem; conflict?: Conflict; prepared?: Prepared } {
   const op = String(raw.op);
   switch (op) {
@@ -184,6 +228,8 @@ function prepare(
     case "issue.set":
     case "issue.comment":
     case "issue.link":
+    case "project.create":
+    case "project.set":
       if (!hasScope(actor, "write:issues")) return { problem: problem(index, op, "missing scope write:issues") };
       break;
     case "memory.add":
@@ -203,8 +249,12 @@ function prepare(
   }
 
   switch (op) {
+    case "project.create":
+      return prepareProjectCreate(db, actor, raw, index, ctx);
+    case "project.set":
+      return prepareProjectSet(db, actor, raw, index);
     case "issue.create":
-      return prepareIssueCreate(db, actor, raw, index);
+      return prepareIssueCreate(db, actor, raw, index, ctx);
     case "issue.set":
       return prepareIssueSet(db, actor, raw, index);
     case "issue.comment":
@@ -255,7 +305,53 @@ function byName(db: Db, agentId: string | undefined, fallback: string): string {
   return `agent:${db.agentName(agentId)}`;
 }
 
-function prepareIssueCreate(db: Db, actor: Actor, raw: Op, index: number) {
+function canonicalTime(value: unknown): string | null {
+  if (typeof value !== "string" && typeof value !== "number") return null;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+/**
+ * Read an `import` envelope: `{ author, at, updated_at?, key? }`. Only an admin may set
+ * another author or a past time. Every live write is stamped with its own token's name and now.
+ */
+function readImport(actor: Actor, raw: Op, index: number, op: string): { imported: Imported | null; problem?: Problem } {
+  if (raw.import === undefined) return { imported: null };
+  if (!hasScope(actor, "admin")) return { imported: null, problem: problem(index, op, "import needs the admin scope") };
+  if (!isRecord(raw.import)) return { imported: null, problem: problem(index, op, "import must be an object") };
+  const author = typeof raw.import.author === "string" ? raw.import.author.trim() : "";
+  if (!author || author.length > 100) return { imported: null, problem: problem(index, op, "import.author is required") };
+  const at = canonicalTime(raw.import.at);
+  if (!at) return { imported: null, problem: problem(index, op, "import.at must be a valid time") };
+  const updated = raw.import.updated_at === undefined ? at : canonicalTime(raw.import.updated_at);
+  if (!updated) return { imported: null, problem: problem(index, op, "import.updated_at must be a valid time") };
+  const key = typeof raw.import.key === "string" ? raw.import.key.trim() : null;
+  return { imported: { author, at, updated_at: updated, key } };
+}
+
+/**
+ * Resolve the project an issue names. Returns the project id, a name to resolve at apply
+ * time (created earlier in the same commit), or a problem.
+ */
+function resolveIssueProject(
+  db: Db,
+  value: unknown,
+  index: number,
+  op: string,
+  ctx: CommitContext | null,
+): { id: string | null; pendingName?: string; problem?: Problem } {
+  if (value === undefined || value === null || value === "") {
+    if (db.requireProject()) return { id: null, problem: problem(index, op, "project is required: name an existing project") };
+    return { id: null };
+  }
+  if (typeof value !== "string") return { id: null, problem: problem(index, op, "project must be a project name or id") };
+  const found = db.findProject(value.trim());
+  if (found) return { id: found.id };
+  if (ctx?.newProjects.has(value.trim().toLowerCase())) return { id: null, pendingName: value.trim() };
+  return { id: null, problem: problem(index, op, `project ${value} does not exist; create it with project.create first`) };
+}
+
+function prepareIssueCreate(db: Db, actor: Actor, raw: Op, index: number, ctx: CommitContext) {
   const op = "issue.create";
   const title = typeof raw.title === "string" ? raw.title.trim() : "";
   if (!title) return { problem: problem(index, op, "title is required") };
@@ -268,17 +364,35 @@ function prepareIssueCreate(db: Db, actor: Actor, raw: Op, index: number) {
   const labels = Array.isArray(raw.labels) ? raw.labels.filter((item) => typeof item === "string") : [];
   const assignee = typeof raw.assignee === "string" ? raw.assignee : null;
   const parentId = typeof raw.parent_id === "string" ? raw.parent_id : null;
-  const project = typeof raw.project === "string" ? raw.project : null;
   const due = typeof raw.due === "string" ? raw.due : null;
   if (parentId && !loadIssue(db, parentId)) return { problem: problem(index, op, "parent_id does not exist") };
+  const projectRef = resolveIssueProject(db, raw.project, index, op, ctx);
+  if (projectRef.problem) return { problem: projectRef.problem };
+  const { imported, problem: importProblem } = readImport(actor, raw, index, op);
+  if (importProblem) return { problem: importProblem };
+  let importedNumber: number | null = null;
+  if (imported?.key) {
+    const match = new RegExp(`^${db.issuePrefix()}-(\\d+)$`).exec(imported.key);
+    if (!match) return { problem: problem(index, op, `import.key must look like ${db.issuePrefix()}-<number>`) };
+    if (loadIssue(db, imported.key)) return { problem: problem(index, op, `issue ${imported.key} already exists`) };
+    importedNumber = Number(match[1]);
+  }
 
   return {
     prepared: {
       op,
       apply(syncId: number, commitId: string) {
         const id = db.nextId("iss");
-        const key = db.nextIssueKey();
-        const now = new Date().toISOString();
+        let key: string;
+        if (imported?.key && importedNumber !== null) {
+          key = imported.key;
+          db.bumpIssueSeq(importedNumber);
+        } else {
+          key = db.nextIssueKey();
+        }
+        const project = projectRef.id ?? (projectRef.pendingName ? db.findProject(projectRef.pendingName)?.id ?? null : null);
+        const now = imported?.at ?? new Date().toISOString();
+        const updatedAt = imported?.updated_at ?? now;
         const fieldVersions = {
           title: syncId,
           description: syncId,
@@ -293,15 +407,18 @@ function prepareIssueCreate(db: Db, actor: Actor, raw: Op, index: number) {
         const fieldWriters = Object.fromEntries(Object.keys(fieldVersions).map((field) => [field, actor.id]));
         db.exec(
           `INSERT INTO issues(id, key, title, description, status, priority, assignee, labels, parent_id, project, due,
-             created_by, version, field_versions, field_writers, deleted, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+             created_by, version, field_versions, field_writers, deleted, created_at, updated_at, author, imported)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
           id, key, title, description, status, priority, assignee, JSON.stringify(labels), parentId, project, due,
-          actor.id, syncId, JSON.stringify(fieldVersions), JSON.stringify(fieldWriters), now, now,
+          actor.id, syncId, JSON.stringify(fieldVersions), JSON.stringify(fieldWriters), now, updatedAt,
+          imported?.author ?? actor.name, imported ? 1 : 0,
         );
-        db.indexDoc({ entity: "issue", entity_id: id, title, text: `${title}\n${description}`, sync_id: syncId });
+        db.indexDoc({ entity: "issue", entity_id: id, title, text: `${title}\n${description}`, sync_id: syncId }, false);
+        db.touchProject(project, updatedAt);
         db.writeChange({
           sync_id: syncId, commit_id: commitId, entity: "issue", entity_id: id, field: null, op,
-          value: JSON.stringify({ id, key, title, status }), agent_id: actor.id, at: now,
+          value: JSON.stringify({ id, key, title, status, project, ...(imported ? { imported: imported.author } : {}) }),
+          agent_id: actor.id, at: now,
         });
         return { id };
       },
@@ -339,6 +456,11 @@ function prepareIssueSet(db: Db, actor: Actor, raw: Op, index: number) {
     };
   }
   let value = raw.value;
+  if (field === "project") {
+    const projectRef = resolveIssueProject(db, raw.value, index, op, null);
+    if (projectRef.problem) return { problem: projectRef.problem };
+    value = projectRef.id;
+  }
   if (field === "description" && isRecord(raw.replace)) {
     const anchor = typeof raw.replace.anchor === "string" ? raw.replace.anchor : "";
     const replacement = typeof raw.replace.with === "string" ? raw.replace.with : "";
@@ -367,6 +489,9 @@ function prepareIssueSet(db: Db, actor: Actor, raw: Op, index: number) {
           new Date().toISOString(),
           issue.id,
         );
+        const at = new Date().toISOString();
+        db.touchProject(issue.project, at);
+        if (field === "project") db.touchProject(normalized as string | null, at);
         if (field === "title" || field === "description") {
           const title = field === "title" ? String(normalized) : issue.title;
           const description = field === "description" ? String(normalized) : issue.description;
@@ -435,20 +560,30 @@ function prepareComment(db: Db, actor: Actor, raw: Op, index: number) {
   if (!id || !body) return { problem: problem(index, op, "id and body are required") };
   const issue = loadIssue(db, id);
   if (!issue || issue.deleted) return { problem: problem(index, op, "issue not found") };
+  const { imported, problem: importProblem } = readImport(actor, raw, index, op);
+  if (importProblem) return { problem: importProblem };
   return {
     prepared: {
       op,
       apply(syncId: number, commitId: string) {
         const commentId = db.nextId("cmt");
+        const at = imported?.at ?? new Date().toISOString();
+        const author = imported?.author ?? actor.name;
         db.exec(
-          "INSERT INTO issue_comments(id, issue_id, author, body, sync_id) VALUES (?, ?, ?, ?, ?)",
-          commentId, issue.id, actor.id, body, syncId,
+          `INSERT INTO issue_comments(id, issue_id, author, body, sync_id, created_at, created_by, imported)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          commentId, issue.id, author, body, syncId, at, actor.id, imported ? 1 : 0,
         );
-        db.exec("UPDATE issues SET version = ?, updated_at = ? WHERE id = ?", syncId, new Date().toISOString(), issue.id);
+        if (imported) {
+          db.exec("UPDATE issues SET version = ? WHERE id = ?", syncId, issue.id);
+        } else {
+          db.exec("UPDATE issues SET version = ?, updated_at = ? WHERE id = ?", syncId, at, issue.id);
+        }
+        db.touchProject(issue.project, at);
         db.writeChange({
           sync_id: syncId, commit_id: commitId, entity: "issue_comment", entity_id: commentId,
-          field: "body", op, value: JSON.stringify({ issue_id: issue.id, body }), agent_id: actor.id,
-          at: new Date().toISOString(),
+          field: "body", op, value: JSON.stringify({ issue_id: issue.id, author, body }), agent_id: actor.id,
+          at,
         });
         return { id: commentId };
       },
@@ -527,7 +662,7 @@ function prepareMemoryAdd(db: Db, actor: Actor, raw: Op, index: number) {
           title: subject ?? content.slice(0, 120),
           text: `${subject ?? ""}\n${content}`,
           sync_id: syncId,
-        });
+        }, false);
         db.writeChange({
           sync_id: syncId, commit_id: commitId, entity: "memory", entity_id: id, field: "content", op,
           value: JSON.stringify({ content, scope, kind }), agent_id: actor.id, at: now,
@@ -585,7 +720,7 @@ function prepareSupersede(db: Db, actor: Actor, raw: Op, index: number) {
         db.indexDoc({
           entity: "memory", entity_id: newId, title: subject ?? content.slice(0, 120),
           text: `${subject ?? ""}\n${content}`, sync_id: syncId,
-        });
+        }, false);
         db.writeChange({
           sync_id: syncId, commit_id: commitId, entity: "memory", entity_id: newId, field: "content", op,
           value: JSON.stringify({ content, supersedes_id: memory.id }), agent_id: actor.id, at: now,
@@ -668,11 +803,12 @@ function prepareEvent(db: Db, actor: Actor, raw: Op, index: number) {
           JSON.stringify(event.refs), link.issue_id, link.issue_key, event.supersedes_source, event.details,
           syncId, actor.id,
         );
-        db.resolveSupersedes();
+        db.linkSupersedes(id, event.source_id, event.supersedes_source);
         db.indexDoc({
           entity: "event", entity_id: id, title: event.summary.slice(0, 180),
           text: `${event.summary}\n${event.project ?? ""} ${event.type}`, sync_id: syncId,
-        });
+        }, false);
+        db.touchProject(event.project, event.ts);
         db.writeChange({
           sync_id: syncId, commit_id: commitId, entity: "event", entity_id: id, field: null, op,
           value: JSON.stringify({ type: event.type, summary: event.summary, ts: event.ts, actor: event.actor }),
@@ -711,7 +847,8 @@ function prepareArtifact(db: Db, actor: Actor, raw: Op, index: number) {
           entity: "artifact", entity_id: id, title: artifact.path,
           text: `${artifact.path}\n${artifact.note ?? ""} ${artifact.kind ?? ""} ${artifact.project ?? ""}\n${artifact.details ?? ""}`,
           sync_id: syncId,
-        });
+        }, false);
+        db.touchProject(artifact.project, artifact.ts);
         db.writeChange({
           sync_id: syncId, commit_id: commitId, entity: "artifact", entity_id: id, field: null, op,
           value: JSON.stringify({
@@ -773,7 +910,7 @@ function prepareDeck(db: Db, actor: Actor, raw: Op, index: number, commitDeckId:
           entryId, deckId, kind, JSON.stringify(payload), ordinal, actor.id, syncId,
         );
         const search = deckPlaceholder.searchText({ kind, payload });
-        if (search) db.indexDoc({ entity: "deck", entity_id: entryId, title: search.title, text: search.text, sync_id: syncId });
+        if (search) db.indexDoc({ entity: "deck", entity_id: entryId, title: search.title, text: search.text, sync_id: syncId }, false);
         db.writeChange({
           sync_id: syncId, commit_id: commitId, entity: "deck", entity_id: entryId, field: "payload", op,
           value: JSON.stringify({ deck_id: deckId, kind }), agent_id: actor.id, at: new Date().toISOString(),
@@ -784,3 +921,143 @@ function prepareDeck(db: Db, actor: Actor, raw: Op, index: number, commitDeckId:
   };
 }
 
+
+function projectFieldProblem(db: Db, field: string, value: unknown, selfId: string | null): string | null {
+  if (typeof value !== "string") return `${field} must be a string`;
+  if (field === "name") {
+    const name = value.trim();
+    if (!name || name.length > MAX_PROJECT_NAME || /[\r\n]/.test(name)) return `name must be one line of at most ${MAX_PROJECT_NAME} characters`;
+    if (/^prj_[0-9a-z]+$/.test(name)) return "name must not look like a project id";
+    const existing = db.findProject(name);
+    if (existing && existing.id !== selfId) return `project ${existing.name} already exists`;
+  }
+  if (field === "state" && !(PROJECT_STATES as readonly string[]).includes(value)) {
+    return `state must be one of ${PROJECT_STATES.join(", ")}`;
+  }
+  if (field === "description" && value.length > MAX_PROJECT_DESCRIPTION) {
+    return `description is at most ${MAX_PROJECT_DESCRIPTION} characters; put long text in content`;
+  }
+  if (field === "content" && value.length > MAX_PROJECT_CONTENT) return `content is at most ${MAX_PROJECT_CONTENT} characters`;
+  return null;
+}
+
+function indexProject(db: Db, project: { id: string; name: string; description: string; content: string }, syncId: number, replace: boolean) {
+  db.indexDoc({
+    entity: "project",
+    entity_id: project.id,
+    title: project.name,
+    text: `${project.name}\n${project.description}\n${project.content}`,
+    sync_id: syncId,
+  }, replace);
+}
+
+function prepareProjectCreate(db: Db, actor: Actor, raw: Op, index: number, ctx: CommitContext) {
+  const op = "project.create";
+  const name = typeof raw.name === "string" ? raw.name.trim() : "";
+  if (!name) return { problem: problem(index, op, "name is required") };
+  const state = typeof raw.state === "string" ? raw.state : "planned";
+  const description = typeof raw.description === "string" ? raw.description.trim() : "";
+  const content = typeof raw.content === "string" ? raw.content : "";
+  for (const [field, value] of [["name", name], ["state", state], ["description", description], ["content", content]] as const) {
+    const message = projectFieldProblem(db, field, value, null);
+    if (message) return { problem: problem(index, op, message) };
+  }
+  if (ctx.newProjects.has(name.toLowerCase())) return { problem: problem(index, op, `project ${name} is created twice in this commit`) };
+  const { imported, problem: importProblem } = readImport(actor, raw, index, op);
+  if (importProblem) return { problem: importProblem };
+  ctx.newProjects.add(name.toLowerCase());
+  return {
+    prepared: {
+      op,
+      apply(syncId: number, commitId: string) {
+        const id = db.nextId("prj");
+        const at = imported?.at ?? new Date().toISOString();
+        const updatedAt = imported?.updated_at ?? at;
+        const fields = Object.fromEntries(PROJECT_FIELDS.map((field) => [field, syncId]));
+        const writers = Object.fromEntries(PROJECT_FIELDS.map((field) => [field, actor.id]));
+        db.exec(
+          `INSERT INTO projects(id, name, state, description, content, author, imported, created_by, version,
+             field_versions, field_writers, created_at, updated_at, last_activity_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          id, name, state, description, content, imported?.author ?? actor.name, imported ? 1 : 0, actor.id, syncId,
+          JSON.stringify(fields), JSON.stringify(writers), at, updatedAt, updatedAt,
+        );
+        indexProject(db, { id, name, description, content }, syncId, false);
+        db.writeChange({
+          sync_id: syncId, commit_id: commitId, entity: "project", entity_id: id, field: null, op,
+          value: JSON.stringify({ name, state, description, content, ...(imported ? { imported: imported.author } : {}) }),
+          agent_id: actor.id, at,
+        });
+        return { id };
+      },
+    },
+  };
+}
+
+function prepareProjectSet(db: Db, actor: Actor, raw: Op, index: number) {
+  const op = "project.set";
+  const id = typeof raw.id === "string" ? raw.id.trim() : "";
+  const field = typeof raw.field === "string" ? raw.field : "";
+  if (!id || !field) return { problem: problem(index, op, "id and field are required") };
+  if (!(PROJECT_FIELDS as readonly string[]).includes(field)) {
+    return { problem: problem(index, op, `field ${field} cannot be set; fields are ${PROJECT_FIELDS.join(", ")}`) };
+  }
+  const project = db.findProject(id);
+  if (!project) return { problem: problem(index, op, "project not found") };
+  const fieldVersions = versions(project.field_versions);
+  const actual = fieldVersions[field] ?? project.version;
+  if ((GUARDED_PROJECT_FIELDS as readonly string[]).includes(field) && typeof raw.expect !== "number") {
+    return { problem: problem(index, op, `expect is required for ${field}: read the project, then send its field version`) };
+  }
+  if (typeof raw.expect === "number" && raw.expect !== actual) {
+    const fieldWriters = writers(project.field_writers);
+    return {
+      conflict: {
+        id: project.id,
+        field,
+        expected: raw.expect,
+        actual,
+        current: project[field as keyof ProjectRow] as string,
+        by: byName(db, fieldWriters[field] ?? project.created_by, actor.name),
+      } satisfies Conflict,
+    };
+  }
+  let value = raw.value;
+  if ((field === "content" || field === "description") && isRecord(raw.replace)) {
+    const anchor = typeof raw.replace.anchor === "string" ? raw.replace.anchor : "";
+    const replacement = typeof raw.replace.with === "string" ? raw.replace.with : "";
+    const current = field === "content" ? project.content : project.description;
+    if (!anchor) return { problem: problem(index, op, "replace.anchor is required") };
+    if (!current.includes(anchor)) return { problem: problem(index, op, `anchor is not in the ${field}`) };
+    value = current.replace(anchor, replacement);
+  }
+  if (typeof value === "string" && (field === "name" || field === "description")) value = value.trim();
+  const message = projectFieldProblem(db, field, value, project.id);
+  if (message) return { problem: problem(index, op, message) };
+  const next = value as string;
+
+  return {
+    prepared: {
+      op,
+      apply(syncId: number, commitId: string) {
+        const now = new Date().toISOString();
+        const nextVersions = { ...fieldVersions, [field]: syncId };
+        const nextWriters = { ...writers(project.field_writers), [field]: actor.id };
+        db.exec(
+          `UPDATE projects SET ${field} = ?, version = ?, field_versions = ?, field_writers = ?, updated_at = ?,
+             last_activity_at = MAX(last_activity_at, ?) WHERE id = ?`,
+          next, syncId, JSON.stringify(nextVersions), JSON.stringify(nextWriters), now, now, project.id,
+        );
+        if (field !== "state") {
+          const updated = { ...project, [field]: next };
+          indexProject(db, updated, syncId, true);
+        }
+        db.writeChange({
+          sync_id: syncId, commit_id: commitId, entity: "project", entity_id: project.id, field, op,
+          value: JSON.stringify(next), agent_id: actor.id, at: now,
+        });
+        return { id: project.id };
+      },
+    },
+  };
+}

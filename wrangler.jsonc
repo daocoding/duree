@@ -11,6 +11,7 @@
     "DUREE_WORKSPACE": "main",
     "DUREE_ISSUE_PREFIX": "HUB",
     "DUREE_STATUSES": "todo,in_progress,in_review,done,canceled",
+    "DUREE_DAILY_CAP": "5000",
     "DUREE_BOOTSTRAP_TOKEN": "test-token-not-a-secret",
     "DUREE_ALLOW_DEV_AUTH": "1"
   },

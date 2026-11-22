@@ -1,6 +1,6 @@
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { loadConfig, renderWrangler, repoRoot, scanTree, SECRET_PATTERNS } from "../config/load";
 import { ConfigError } from "../config/schema";
@@ -18,6 +18,20 @@ describe("config", () => {
     expect(rendered).not.toContain("DUREE_ALLOW_DEV_AUTH");
     expect(rendered).toContain("\"DUREE_ISSUE_PREFIX\": \"EX\"");
     expect(rendered).toContain("example-not-a-real-account");
+  });
+
+  it("renders an entry point that wrangler can resolve from dist/, and the write limits", () => {
+    const loaded = loadConfig({ root: repoRoot(), overlayDir: "examples/minimal" });
+    const rendered = JSON.parse(renderWrangler(loaded)) as { main: string; vars: Record<string, string> };
+    // scripts/deploy writes this file to dist/, and wrangler resolves main relative to the file.
+    expect(existsSync(resolve(loaded.root, "dist", rendered.main))).toBe(true);
+    expect(rendered.vars).toMatchObject({ DUREE_REQUIRE_PROJECT: "0", DUREE_DAILY_CAP: "2000", DUREE_CAPTURE_STALE_HOURS: "3" });
+  });
+
+  it("rejects a daily cap smaller than one full commit", () => {
+    const dir = mkdtempSync(join(tmpdir(), "duree-cap-"));
+    writeFileSync(join(dir, "hub.yaml"), "writes:\n  daily_cap: 50\n");
+    expect(() => loadConfig({ root: repoRoot(), overlayDir: dir })).toThrow(/writes\.daily_cap/);
   });
 
   it("names the field path for an unknown key and a wrong type", () => {

@@ -123,7 +123,8 @@ export function renderWrangler(loaded: LoadedConfig): string {
   const { config, overlay } = loaded;
   const document = {
     name: overlay.worker_name ?? "duree",
-    main: "core/index.ts",
+    // Wrangler resolves main relative to this file, which is written to dist/.
+    main: "../core/index.ts",
     compatibility_date: "2026-11-04",
     compatibility_flags: ["nodejs_compat"],
     ...(overlay.account_id ? { account_id: overlay.account_id } : {}),
@@ -131,6 +132,9 @@ export function renderWrangler(loaded: LoadedConfig): string {
       DUREE_WORKSPACE: config.workspace.default,
       DUREE_ISSUE_PREFIX: config.workspace.issue_prefix,
       DUREE_STATUSES: config.workspace.statuses.join(","),
+      DUREE_REQUIRE_PROJECT: config.workspace.require_project ? "1" : "0",
+      DUREE_DAILY_CAP: String(config.writes.daily_cap),
+      DUREE_CAPTURE_STALE_HOURS: String(config.writes.capture_stale_hours),
     },
     durable_objects: {
       bindings: [{ name: "WORKSPACE", class_name: "Workspace" }],

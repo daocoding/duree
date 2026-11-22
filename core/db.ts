@@ -1,5 +1,5 @@
 import { sha256Hex } from "./hash";
-import type { Actor } from "./types";
+import type { Actor, Quota } from "./types";
 import { SCHEMA_VERSION } from "./types";
 
 const SCHEMA = [
@@ -35,6 +35,22 @@ const SCHEMA = [
     deleted INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    state TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    content TEXT NOT NULL DEFAULT '',
+    author TEXT NOT NULL,
+    imported INTEGER NOT NULL DEFAULT 0,
+    created_by TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    field_versions TEXT NOT NULL,
+    field_writers TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    last_activity_at TEXT NOT NULL
   )`,
   `CREATE TABLE IF NOT EXISTS issue_comments (
     id TEXT PRIMARY KEY,
@@ -162,6 +178,15 @@ const SCHEMA = [
   `CREATE INDEX IF NOT EXISTS changes_entity ON changes(entity, entity_id)`,
   `CREATE INDEX IF NOT EXISTS memories_scope ON memories(scope, status)`,
   `CREATE INDEX IF NOT EXISTS issues_status ON issues(status)`,
+  // Every read and write path below is an indexed lookup. A full scan here is paid
+  // on every request, and on Cloudflare's free plan rows read are capped per day.
+  `CREATE INDEX IF NOT EXISTS events_supersedes_source ON events(supersedes_source) WHERE supersedes_source IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS issues_version ON issues(version)`,
+  `CREATE INDEX IF NOT EXISTS memories_version ON memories(version)`,
+  `CREATE INDEX IF NOT EXISTS issue_comments_issue ON issue_comments(issue_id, sync_id)`,
+  `CREATE INDEX IF NOT EXISTS issue_links_to ON issue_links(to_id)`,
+  `CREATE INDEX IF NOT EXISTS deck_entries_deck ON deck_entries(deck_id, ordinal)`,
+  `CREATE INDEX IF NOT EXISTS issues_project ON issues(project, status)`,
 ];
 
 export type SqlRow = Record<string, SqlStorageValue>;
@@ -175,18 +200,51 @@ export class Db {
   migrate(): void {
     for (const statement of SCHEMA) this.storage.sql.exec(statement);
     this.ensureColumn("artifacts", "details", "TEXT");
+    this.ensureColumn("issues", "author", "TEXT");
+    this.ensureColumn("issues", "imported", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("issue_comments", "created_at", "TEXT");
+    this.ensureColumn("issue_comments", "created_by", "TEXT");
+    this.ensureColumn("issue_comments", "imported", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("agents", "daily_cap", "INTEGER");
+    this.ensureColumn("agents", "usage_day", "TEXT");
+    this.ensureColumn("agents", "usage_count", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("agents", "last_write_at", "TEXT");
     this.insertMeta("schema_version", String(SCHEMA_VERSION));
     this.insertMeta("last_sync_id", "0");
     this.insertMeta("index_version", "0");
     this.insertMeta("issue_seq", "0");
     const current = Number(this.meta("schema_version") ?? "0");
     if (current < SCHEMA_VERSION) this.setMeta("schema_version", String(SCHEMA_VERSION));
-    if (!this.meta("issue_prefix")) {
-      this.setMeta("issue_prefix", this.env.DUREE_ISSUE_PREFIX || "HUB");
+    // Deployed config is the source of truth on every start, so a changed status list
+    // or prefix takes effect instead of being shadowed by the value stored at first boot.
+    this.syncMeta("issue_prefix", this.env.DUREE_ISSUE_PREFIX, "HUB");
+    this.syncMeta("statuses", this.env.DUREE_STATUSES, "todo,in_progress,in_review,done,canceled");
+    this.syncMeta("require_project", this.env.DUREE_REQUIRE_PROJECT, "0");
+    this.linkSearchRowids();
+  }
+
+  private syncMeta(key: string, configured: string | undefined, fallback: string): void {
+    const value = configured?.trim();
+    if (value) {
+      if (this.meta(key) !== value) this.setMeta(key, value);
+    } else if (!this.meta(key)) {
+      this.setMeta(key, fallback);
     }
-    if (!this.meta("statuses")) {
-      this.setMeta("statuses", this.env.DUREE_STATUSES || "todo,in_progress,in_review,done,canceled");
-    }
+  }
+
+  /**
+   * search_fts rows share their rowid with search_docs so a document is removed by rowid.
+   * FTS5 cannot index doc_id, so deleting by doc_id read the whole index on every write.
+   * Databases written before this rule are rebuilt once.
+   */
+  private linkSearchRowids(): void {
+    if (this.meta("search_rowids") === "1") return;
+    this.storage.sql.exec("DELETE FROM search_fts");
+    this.storage.sql.exec(
+      `INSERT INTO search_fts(rowid, doc_id, entity, entity_id, title, text)
+       SELECT rowid, doc_id, entity, entity_id, title, text FROM search_docs`,
+    );
+    this.setMeta("search_rowids", "1");
   }
 
   noteWorkspace(name: string): void {
@@ -261,8 +319,32 @@ export class Db {
     const first = current + 1;
     const last = current + count;
     this.setMeta("last_sync_id", String(last));
-    this.setMeta("index_version", String(last));
     return { first, last };
+  }
+
+  /** The lexical index is written in the same transaction as the record, so it is never behind. */
+  indexVersion(): number {
+    return this.version();
+  }
+
+  requireProject(): boolean {
+    return this.meta("require_project") === "1";
+  }
+
+  defaultDailyCap(): number {
+    const value = Number(this.env.DUREE_DAILY_CAP ?? "2000");
+    return Number.isInteger(value) && value >= 0 ? value : 2000;
+  }
+
+  captureStaleHours(): number {
+    const value = Number(this.env.DUREE_CAPTURE_STALE_HOURS ?? "3");
+    return Number.isFinite(value) && value > 0 ? value : 3;
+  }
+
+  /** Raise the issue counter so the next created key follows an imported one. */
+  bumpIssueSeq(number: number): void {
+    const current = Number(this.meta("issue_seq") ?? "0");
+    if (number > current) this.setMeta("issue_seq", String(number));
   }
 
   nextIssueKey(): string {
@@ -272,13 +354,67 @@ export class Db {
   }
 
   actorByHash(hash: string): Actor | null {
-    const rows = this.exec<{ id: string; name: string; scopes: string; revoked_at: string | null }>(
-      "SELECT id, name, scopes, revoked_at FROM agents WHERE token_hash = ?",
+    const rows = this.exec<{ id: string; name: string; kind: string; scopes: string; revoked_at: string | null }>(
+      "SELECT id, name, kind, scopes, revoked_at FROM agents WHERE token_hash = ?",
       hash,
     );
     const row = rows[0];
     if (!row || row.revoked_at) return null;
-    return { id: row.id, name: row.name, scopes: JSON.parse(row.scopes) as string[] };
+    return { id: row.id, name: row.name, kind: row.kind, scopes: JSON.parse(row.scopes) as string[] };
+  }
+
+  /** Today's usage against the agent's cap. Days are UTC, like the platform's own daily limits. */
+  quota(agentId: string, now = new Date()): Quota {
+    const day = now.toISOString().slice(0, 10);
+    const row = this.exec<{ daily_cap: number | null; usage_day: string | null; usage_count: number }>(
+      "SELECT daily_cap, usage_day, usage_count FROM agents WHERE id = ?",
+      agentId,
+    )[0];
+    const cap = row?.daily_cap ?? this.defaultDailyCap();
+    const used = row && row.usage_day === day ? row.usage_count : 0;
+    const reset = new Date(`${day}T00:00:00.000Z`);
+    reset.setUTCDate(reset.getUTCDate() + 1);
+    return { day, used, cap, resets_at: reset.toISOString() };
+  }
+
+  /**
+   * Count `changes` written changes against today's cap and stamp the agent's last write.
+   * Returns the quota when the commit would exceed the cap; then nothing is counted.
+   */
+  chargeQuota(agentId: string, changes: number, now = new Date()): Quota | null {
+    const quota = this.quota(agentId, now);
+    if (quota.cap > 0 && quota.used + changes > quota.cap) return quota;
+    this.storage.sql.exec(
+      "UPDATE agents SET usage_day = ?, usage_count = ?, last_write_at = ? WHERE id = ?",
+      quota.day,
+      quota.used + changes,
+      now.toISOString(),
+      agentId,
+    );
+    return null;
+  }
+
+  setDailyCap(idOrName: string, cap: number | null): boolean {
+    const row = this.exec<{ id: string }>(
+      "SELECT id FROM agents WHERE (id = ? OR name = ?) AND revoked_at IS NULL",
+      idOrName,
+      idOrName,
+    )[0];
+    if (!row) return false;
+    this.storage.sql.exec("UPDATE agents SET daily_cap = ? WHERE id = ?", cap, row.id);
+    return true;
+  }
+
+  /** Last write of each live collector. Silence past the threshold is reported, not hidden. */
+  captureHealth(now = new Date()): Array<{ agent: string; last_write_at: string | null; stale: boolean }> {
+    const limit = this.captureStaleHours() * 3_600_000;
+    return this.exec<{ name: string; last_write_at: string | null }>(
+      "SELECT name, last_write_at FROM agents WHERE kind = 'collector' AND revoked_at IS NULL ORDER BY name",
+    ).map((row) => ({
+      agent: row.name,
+      last_write_at: row.last_write_at,
+      stale: !row.last_write_at || now.getTime() - Date.parse(row.last_write_at) > limit,
+    }));
   }
 
   async ensureBootstrap(token: string): Promise<void> {
@@ -297,18 +433,25 @@ export class Db {
     );
   }
 
-  async insertAgent(name: string, token: string, scopes: string[], kind = "agent"): Promise<{ id: string }> {
+  async insertAgent(
+    name: string,
+    token: string,
+    scopes: string[],
+    kind = "agent",
+    dailyCap: number | null = null,
+  ): Promise<{ id: string }> {
     const hash = await sha256Hex(token);
     const id = this.nextId("agent");
     this.storage.sql.exec(
-      `INSERT INTO agents(id, name, kind, token_hash, scopes, revoked_at, created_at)
-       VALUES (?, ?, ?, ?, ?, NULL, ?)`,
+      `INSERT INTO agents(id, name, kind, token_hash, scopes, revoked_at, created_at, daily_cap)
+       VALUES (?, ?, ?, ?, ?, NULL, ?, ?)`,
       id,
       name,
       kind,
       hash,
       JSON.stringify(scopes),
       new Date().toISOString(),
+      dailyCap,
     );
     return { id };
   }
@@ -368,18 +511,19 @@ export class Db {
     const title = doc.title.slice(0, 500);
     const text = doc.text.slice(0, 8_000);
     if (replace) this.removeDoc(doc.entity, doc.entity_id);
-    this.storage.sql.exec(
+    const inserted = this.exec<{ rid: number }>(
       `INSERT INTO search_docs(doc_id, entity, entity_id, chunk_no, title, text, sync_id)
-       VALUES (?, ?, ?, 0, ?, ?, ?)`,
+       VALUES (?, ?, ?, 0, ?, ?, ?) RETURNING rowid AS rid`,
       docId,
       doc.entity,
       doc.entity_id,
       title,
       text,
       doc.sync_id,
-    );
+    )[0]!;
     this.storage.sql.exec(
-      `INSERT INTO search_fts(doc_id, entity, entity_id, title, text) VALUES (?, ?, ?, ?, ?)`,
+      `INSERT INTO search_fts(rowid, doc_id, entity, entity_id, title, text) VALUES (?, ?, ?, ?, ?, ?)`,
+      inserted.rid,
       docId,
       doc.entity,
       doc.entity_id,
@@ -390,8 +534,10 @@ export class Db {
 
   removeDoc(entity: string, entityId: string): void {
     const docId = `${entity}:${entityId}`;
-    this.storage.sql.exec("DELETE FROM search_fts WHERE doc_id = ?", docId);
-    this.storage.sql.exec("DELETE FROM search_docs WHERE doc_id = ?", docId);
+    const row = this.exec<{ rid: number }>("SELECT rowid AS rid FROM search_docs WHERE doc_id = ?", docId)[0];
+    if (!row) return;
+    this.storage.sql.exec("DELETE FROM search_fts WHERE rowid = ?", row.rid);
+    this.storage.sql.exec("DELETE FROM search_docs WHERE rowid = ?", row.rid);
   }
 
   /** Multi-row insert. Durable Object SQLite allows 100 bound parameters per statement. */
@@ -405,27 +551,47 @@ export class Db {
     }
   }
 
-  resolveSupersedes(): number {
-    const before = this.exec<{ n: number }>(
-      "SELECT count(*) AS n FROM events WHERE supersedes_source IS NOT NULL AND supersedes_id IS NULL",
-    )[0]?.n ?? 0;
-    this.storage.sql.exec(
-      `UPDATE events
-       SET supersedes_id = COALESCE(
-         (SELECT t.id FROM events AS t WHERE t.source_id = events.supersedes_source LIMIT 1),
-         (SELECT t.id FROM events AS t WHERE t.id = events.supersedes_source LIMIT 1)
-       )
-       WHERE supersedes_source IS NOT NULL
-         AND supersedes_id IS NULL
-         AND (
-           EXISTS (SELECT 1 FROM events AS t WHERE t.source_id = events.supersedes_source)
-           OR EXISTS (SELECT 1 FROM events AS t WHERE t.id = events.supersedes_source)
-         )`,
+  /**
+   * Link a new event to the one it supersedes, and link earlier events that named this
+   * one before it arrived (imports can deliver a correction before its original).
+   * Both are indexed lookups; nothing here reads the whole events table.
+   */
+  linkSupersedes(id: string, sourceId: string, supersedesSource: string | null): void {
+    if (supersedesSource) {
+      const target =
+        this.exec<{ id: string }>("SELECT id FROM events WHERE source_id = ?", supersedesSource)[0] ??
+        this.exec<{ id: string }>("SELECT id FROM events WHERE id = ?", supersedesSource)[0];
+      if (target) this.storage.sql.exec("UPDATE events SET supersedes_id = ? WHERE id = ?", target.id, id);
+    }
+    // One equality per key: SQLite uses the partial index for `=` but scans the table for `IN (...)`.
+    for (const key of sourceId === id ? [id] : [sourceId, id]) {
+      this.storage.sql.exec(
+        "UPDATE events SET supersedes_id = ? WHERE supersedes_source = ? AND supersedes_id IS NULL AND id != ?",
+        id,
+        key,
+        id,
+      );
+    }
+  }
+
+  findProject(idOrName: string): ProjectRow | null {
+    return (
+      this.exec<ProjectRow>("SELECT * FROM projects WHERE id = ?", idOrName)[0] ??
+      this.exec<ProjectRow>("SELECT * FROM projects WHERE name = ?", idOrName)[0] ??
+      null
     );
-    const after = this.exec<{ n: number }>(
-      "SELECT count(*) AS n FROM events WHERE supersedes_source IS NOT NULL AND supersedes_id IS NULL",
-    )[0]?.n ?? 0;
-    return before - after;
+  }
+
+  /** Move a project's last-activity time forward. Older timestamps (imports) never move it back. */
+  touchProject(idOrName: string | null, at: string): void {
+    if (!idOrName) return;
+    this.storage.sql.exec(
+      "UPDATE projects SET last_activity_at = ? WHERE (id = ? OR name = ?) AND last_activity_at < ?",
+      at,
+      idOrName,
+      idOrName,
+      at,
+    );
   }
 
   replayedCommit(agentId: string, clientTxnId: string): string | null {
@@ -458,6 +624,23 @@ export class Db {
       row.result,
     );
   }
+}
+
+export interface ProjectRow {
+  id: string;
+  name: string;
+  state: string;
+  description: string;
+  content: string;
+  author: string;
+  imported: number;
+  created_by: string;
+  version: number;
+  field_versions: string;
+  field_writers: string;
+  created_at: string;
+  updated_at: string;
+  last_activity_at: string;
 }
 
 export function parseJson<T>(value: string, fallback: T): T {

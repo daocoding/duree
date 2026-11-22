@@ -86,7 +86,7 @@ describe("artifact details", () => {
     expect(got.data.records[0].path).toBe("old/path.md");
     expect(got.data.records[0].details).toBeNull();
     const described = await request(name, "/v1/describe");
-    expect(described.data.schema_version).toBe(2);
+    expect(described.data.schema_version).toBe(3);
   });
 });
 

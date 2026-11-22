@@ -31,6 +31,9 @@ export function searchLexical(db: Db, query: string, limit: number): LexicalHit[
     text: string;
     rank: number;
   }>(
+    // Ranking scores every matching document: measured at about 2 rows read per match
+    // (selecting rowid alone does not change it). Tokens are ANDed, so multi-word queries
+    // match few documents; a single very common word is the expensive case.
     `SELECT doc_id, entity, entity_id, title, text, bm25(search_fts) AS rank
      FROM search_fts
      WHERE search_fts MATCH ?

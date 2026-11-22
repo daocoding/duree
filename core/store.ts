@@ -5,6 +5,15 @@ import { randomToken, sha256Hex } from "./hash";
 import { buildImportCommits } from "./import/jsonl";
 import { changes, describe, getContext, getRecords, listEvents } from "./query";
 import type { Actor, CommitResult } from "./types";
+import { AGENT_KINDS } from "./types";
+
+/** A cap below one full commit (100 changes) would reject every large commit forever. */
+function readCap(value: unknown): number | null | "invalid" {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "number" || !Number.isInteger(value)) return "invalid";
+  if (value === 0 || value >= 100) return value;
+  return "invalid";
+}
 
 export class Store {
   readonly db: Db;
@@ -37,7 +46,7 @@ export class Store {
     return getContext(this.db, actor, input);
   }
 
-  getRecords(actor: Actor, input: { ids?: unknown; fields?: unknown }) {
+  getRecords(actor: Actor, input: { ids?: unknown; fields?: unknown; history?: unknown }) {
     return getRecords(this.db, actor, input);
   }
 
@@ -80,7 +89,7 @@ export class Store {
     };
   }
 
-  async issueToken(actor: Actor, name: unknown, scopes: unknown) {
+  async issueToken(actor: Actor, name: unknown, scopes: unknown, kind: unknown = "agent", dailyCap: unknown = undefined) {
     if (!hasScope(actor, "admin")) {
       return { ok: false as const, error: "forbidden" as const, version: this.db.version() };
     }
@@ -91,9 +100,34 @@ export class Store {
     if (!parsed) {
       return { ok: false as const, error: "validation" as const, version: this.db.version(), problems: [{ message: "scopes must be a non-empty list of known scopes" }] };
     }
+    if (typeof kind !== "string" || !(AGENT_KINDS as readonly string[]).includes(kind)) {
+      return { ok: false as const, error: "validation" as const, version: this.db.version(), problems: [{ message: `kind must be one of ${AGENT_KINDS.join(", ")}` }] };
+    }
+    const cap = readCap(dailyCap);
+    if (cap === "invalid") {
+      return { ok: false as const, error: "validation" as const, version: this.db.version(), problems: [{ message: "daily_cap must be 0 (no cap) or an integer of at least 100" }] };
+    }
     const token = randomToken();
-    const created = await this.db.insertAgent(name, token, parsed);
-    return { ok: true as const, agent_id: created.id, name, scopes: parsed, token };
+    const created = await this.db.insertAgent(name, token, parsed, kind, cap);
+    return { ok: true as const, agent_id: created.id, name, kind, scopes: parsed, daily_cap: cap ?? this.db.defaultDailyCap(), token };
+  }
+
+  /** Admin: change an agent's daily cap. null returns it to the hub default. */
+  setDailyCap(actor: Actor, agent: unknown, dailyCap: unknown) {
+    if (!hasScope(actor, "admin")) {
+      return { ok: false as const, error: "forbidden" as const, version: this.db.version() };
+    }
+    if (typeof agent !== "string" || !agent) {
+      return { ok: false as const, error: "validation" as const, version: this.db.version(), problems: [{ message: "agent is required" }] };
+    }
+    const cap = readCap(dailyCap);
+    if (cap === "invalid") {
+      return { ok: false as const, error: "validation" as const, version: this.db.version(), problems: [{ message: "daily_cap must be null, 0 (no cap), or an integer of at least 100" }] };
+    }
+    if (!this.db.setDailyCap(agent, cap)) {
+      return { ok: false as const, error: "validation" as const, version: this.db.version(), problems: [{ message: "agent not found" }] };
+    }
+    return { ok: true as const, agent, daily_cap: cap ?? this.db.defaultDailyCap() };
   }
 
   revokeToken(actor: Actor, agentId: unknown) {

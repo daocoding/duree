@@ -34,3 +34,35 @@ export async function request(
   }
   return { status: response.status, data, text };
 }
+
+/**
+ * Count rows read and written by every SQL statement a Durable Object runs from now on.
+ * Rows read are a daily limit on Cloudflare's free plan, so tests assert them like any other result.
+ */
+export async function countRows(stub: DurableObjectStub): Promise<() => { read: number; written: number }> {
+  const { runInDurableObject } = await import("cloudflare:test");
+  const cursors: SqlStorageCursor<Record<string, SqlStorageValue>>[] = [];
+  await runInDurableObject(stub, (_instance: unknown, state: DurableObjectState) => {
+    const sql = state.storage.sql as unknown as { exec: (...args: unknown[]) => SqlStorageCursor<Record<string, SqlStorageValue>> };
+    const original = sql.exec.bind(sql);
+    sql.exec = (...args: unknown[]) => {
+      const cursor = original(...args);
+      cursors.push(cursor);
+      return cursor;
+    };
+  });
+  return () => {
+    let read = 0;
+    let written = 0;
+    for (const cursor of cursors.splice(0)) {
+      try {
+        cursor.toArray();
+      } catch {
+        // already consumed
+      }
+      read += cursor.rowsRead;
+      written += cursor.rowsWritten;
+    }
+    return { read, written };
+  };
+}

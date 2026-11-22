@@ -20,7 +20,7 @@ export function buildMcpServer(store: Store, actor: Actor): McpServer {
   server.registerTool(
     "get_context",
     {
-      description: "One read per turn: ranked issues, memories, and activity events, plus the global version and changes since.",
+      description: "One read per turn: ranked issues, memories, activity events, and active projects with their last activity, plus collector capture health, the global version, and changes since.",
       inputSchema: z.object({
         query: z.string().optional(),
         task_id: z.string().optional(),
@@ -33,6 +33,7 @@ export function buildMcpServer(store: Store, actor: Actor): McpServer {
           deck: z.number().optional(),
           event: z.number().optional(),
           artifact: z.number().optional(),
+          project: z.number().optional(),
         }).optional(),
         filters: z.record(z.string(), z.array(z.string())).optional(),
         rerank: z.boolean().optional(),
@@ -44,7 +45,7 @@ export function buildMcpServer(store: Store, actor: Actor): McpServer {
   server.registerTool(
     "commit",
     {
-      description: "One write per turn. Applies a batch atomically, or rejects it and returns current values on conflict. Retries with the same client_txn_id replay.",
+      description: "One write per turn. Applies a batch atomically, or rejects it and returns current values on conflict. Retries with the same client_txn_id replay. Ops: project.create, project.set, issue.create, issue.set, issue.comment, issue.link, memory.add, memory.supersede, memory.archive, event.append, artifact.add, deck.append. An issue names an existing project. Each agent has a daily cap on written changes; error \"quota\" means nothing was written and the same commit can be resent after quota.resets_at.",
       inputSchema: z.object({
         client_txn_id: z.string(),
         deck_id: z.string().optional(),
@@ -58,10 +59,11 @@ export function buildMcpServer(store: Store, actor: Actor): McpServer {
   server.registerTool(
     "get",
     {
-      description: "Full records by id, issue key, or imported source id.",
+      description: "Full records by id, issue key, project name, or imported source id. history: true adds the last 50 changes to each record, newest first.",
       inputSchema: z.object({
         ids: z.array(z.string()).min(1).max(50),
         fields: z.array(z.string()).optional(),
+        history: z.boolean().optional(),
       }),
     },
     async (args) => toolText(store.getRecords(actor, args)),
@@ -113,13 +115,24 @@ export function buildMcpServer(store: Store, actor: Actor): McpServer {
   server.registerTool(
     "issue_token",
     {
-      description: "Admin: mint an agent token. The plaintext token is returned once.",
+      description: "Admin: mint an agent token. The plaintext token is returned once. kind \"collector\" marks a writer whose silence get_context reports. daily_cap: 0 for no cap, or at least 100 changes per UTC day.",
       inputSchema: z.object({
         name: z.string(),
         scopes: z.array(z.string()).min(1),
+        kind: z.string().optional(),
+        daily_cap: z.number().int().optional(),
       }),
     },
-    async (args) => toolText(await store.issueToken(actor, args.name, args.scopes)),
+    async (args) => toolText(await store.issueToken(actor, args.name, args.scopes, args.kind ?? "agent", args.daily_cap)),
+  );
+
+  server.registerTool(
+    "set_daily_cap",
+    {
+      description: "Admin: set an agent's daily cap on written changes (by id or name). null returns it to the hub default; 0 removes the cap.",
+      inputSchema: z.object({ agent: z.string(), daily_cap: z.number().int().nullable() }),
+    },
+    async (args) => toolText(store.setDailyCap(actor, args.agent, args.daily_cap)),
   );
 
   server.registerTool(

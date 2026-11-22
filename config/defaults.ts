@@ -5,6 +5,11 @@ export const DEFAULTS = {
     default: "main",
     issue_prefix: "HUB",
     statuses: ["todo", "in_progress", "in_review", "done", "canceled"],
+    require_project: false,
+  },
+  writes: {
+    daily_cap: 2000,
+    capture_stale_hours: 3,
   },
   auth: {
     bootstrap_admin: true,

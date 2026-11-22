@@ -1,10 +1,12 @@
 import { hasScope } from "./auth";
 import { searchLexical } from "./ranker/lexical";
-import { Db, parseJson, snippet } from "./db";
+import { Db, parseJson, snippet, type ProjectRow } from "./db";
 import type { Actor } from "./types";
-import { LINK_TYPES, SCOPES } from "./types";
+import { AGENT_KINDS, LINK_TYPES, PROJECT_FIELDS, PROJECT_STATES, SCOPES } from "./types";
 
 const OPS = [
+  "project.create",
+  "project.set",
   "issue.create",
   "issue.set",
   "issue.comment",
@@ -26,9 +28,10 @@ const TOOLS = [
   "list_events",
   "issue_token",
   "revoke_token",
+  "set_daily_cap",
 ];
 
-type Kind = "issue" | "memory" | "event" | "deck" | "artifact";
+type Kind = "issue" | "memory" | "event" | "deck" | "artifact" | "project";
 
 function denied(actor: Actor) {
   return !hasScope(actor, "read");
@@ -42,6 +45,7 @@ function clamp(value: unknown, fallback: number): number {
 
 export function describe(db: Db, actor: Actor) {
   const counts = {
+    projects: count(db, "projects"),
     issues: count(db, "issues"),
     memories: count(db, "memories"),
     events: count(db, "events"),
@@ -53,11 +57,17 @@ export function describe(db: Db, actor: Actor) {
     schema_version: Number(db.meta("schema_version") ?? "1"),
     agent_id: actor.id,
     agent_name: actor.name,
+    agent_kind: actor.kind ?? "agent",
+    agent_kinds: AGENT_KINDS,
+    quota: db.quota(actor.id),
     version: db.version(),
-    index_version: Number(db.meta("index_version") ?? "0"),
+    index_version: db.indexVersion(),
     workspace: db.workspaceName(),
     issue_prefix: db.issuePrefix(),
     statuses: db.statuses(),
+    require_project: db.requireProject(),
+    project_states: PROJECT_STATES,
+    project_fields: PROJECT_FIELDS,
     link_types: LINK_TYPES,
     scopes: SCOPES,
     ops: OPS,
@@ -67,11 +77,16 @@ export function describe(db: Db, actor: Actor) {
   };
 }
 
-const COUNTABLE = new Set(["issues", "memories", "events", "artifacts", "changes"]);
+const COUNTABLE = new Set(["projects", "issues", "memories", "events", "artifacts", "changes"]);
 
+/**
+ * Rows are never deleted from these tables (issues and memories change status instead),
+ * so the highest rowid is the row count. count(*) would read every row on each call.
+ * A test compares the two, so a future delete path fails loudly instead of miscounting.
+ */
 function count(db: Db, table: string): number {
   if (!COUNTABLE.has(table)) throw new Error(`unknown table ${table}`);
-  const rows = db.exec<{ n: number }>(`SELECT count(*) AS n FROM ${table}`);
+  const rows = db.exec<{ n: number }>(`SELECT COALESCE(max(rowid), 0) AS n FROM ${table}`);
   return rows[0]?.n ?? 0;
 }
 
@@ -125,7 +140,7 @@ export function changes(db: Db, actor: Actor, input: { since?: number; limit?: n
   };
 }
 
-export function getRecords(db: Db, actor: Actor, input: { ids?: unknown; fields?: unknown }) {
+export function getRecords(db: Db, actor: Actor, input: { ids?: unknown; fields?: unknown; history?: unknown }) {
   if (denied(actor)) return { ok: false as const, error: "forbidden" as const, version: db.version() };
   if (!Array.isArray(input.ids) || input.ids.length === 0) {
     return { ok: false as const, error: "validation" as const, version: db.version(), problems: [{ message: "ids is required" }] };
@@ -135,10 +150,35 @@ export function getRecords(db: Db, actor: Actor, input: { ids?: unknown; fields?
   for (const raw of input.ids.slice(0, 50)) {
     if (typeof raw !== "string") continue;
     const record = loadAny(db, actor, raw);
-    if (record) records.push(record);
-    else missing.push(raw);
+    if (record) {
+      if (input.history === true) record.history = history(db, String(record.entity), String(record.id));
+      records.push(record);
+    } else missing.push(raw);
   }
   return { ok: true as const, version: db.version(), records, missing };
+}
+
+/** Every value a record's fields have held, newest first, from the change log. */
+function history(db: Db, entity: string, id: string) {
+  const names = new Map<string, string>();
+  const name = (agentId: string) => {
+    if (!names.has(agentId)) names.set(agentId, db.agentName(agentId));
+    return names.get(agentId)!;
+  };
+  return db
+    .exec<{ sync_id: number; field: string | null; op: string; value: string | null; agent_id: string; at: string }>(
+      "SELECT sync_id, field, op, value, agent_id, at FROM changes WHERE entity = ? AND entity_id = ? ORDER BY sync_id DESC LIMIT 50",
+      entity,
+      id,
+    )
+    .map((row) => ({
+      sync_id: row.sync_id,
+      field: row.field,
+      op: row.op,
+      value: row.value ? parseJson(row.value, row.value) : null,
+      by: name(row.agent_id),
+      at: row.at,
+    }));
 }
 
 function loadAny(db: Db, actor: Actor, id: string): Record<string, unknown> | null {
@@ -182,14 +222,63 @@ function loadAny(db: Db, actor: Actor, id: string): Record<string, unknown> | nu
       version: deck.version,
     };
   }
+  const project = db.findProject(id);
+  if (project) return presentProject(db, project);
   return null;
 }
 
-function presentIssue(db: Db, issue: Record<string, SqlStorageValue>) {
-  const comments = db.exec<{ id: string; author: string; body: string; sync_id: number }>(
-    "SELECT id, author, body, sync_id FROM issue_comments WHERE issue_id = ? ORDER BY sync_id DESC LIMIT 20",
-    String(issue.id),
+function presentProject(db: Db, project: ProjectRow): Record<string, unknown> {
+  const issues = Object.fromEntries(
+    db
+      .exec<{ status: string; n: number }>(
+        "SELECT status, count(*) AS n FROM issues WHERE project = ? AND deleted = 0 GROUP BY status",
+        project.id,
+      )
+      .map((row) => [row.status, row.n]),
   );
+  return {
+    entity: "project",
+    id: project.id,
+    name: project.name,
+    state: project.state,
+    description: project.description,
+    content: project.content,
+    author: project.author,
+    imported: project.imported === 1,
+    created_at: project.created_at,
+    updated_at: project.updated_at,
+    last_activity_at: project.last_activity_at,
+    issues,
+    version: project.version,
+    field_versions: parseJson(project.field_versions, {}),
+  };
+}
+
+function compactProject(project: Record<string, SqlStorageValue> | ProjectRow) {
+  return {
+    id: project.id,
+    name: project.name,
+    state: project.state,
+    description: project.description,
+    last_activity_at: project.last_activity_at,
+    version: project.version,
+  };
+}
+
+/** Issues store a project id. Rows written before projects existed may hold a bare name. */
+function projectName(db: Db, value: SqlStorageValue): string | null {
+  if (typeof value !== "string" || !value) return null;
+  return db.findProject(value)?.name ?? value;
+}
+
+function presentIssue(db: Db, issue: Record<string, SqlStorageValue>) {
+  const comments = db
+    .exec<{ id: string; author: string; body: string; sync_id: number; created_at: string | null; imported: number }>(
+      `SELECT id, author, body, sync_id, created_at, imported FROM issue_comments
+       WHERE issue_id = ? ORDER BY sync_id DESC LIMIT 20`,
+      String(issue.id),
+    )
+    .map((comment) => ({ ...comment, imported: comment.imported === 1 }));
   return {
     entity: "issue",
     id: issue.id,
@@ -201,8 +290,13 @@ function presentIssue(db: Db, issue: Record<string, SqlStorageValue>) {
     assignee: issue.assignee,
     labels: parseJson(String(issue.labels), []),
     parent_id: issue.parent_id,
-    project: issue.project,
+    project: projectName(db, issue.project),
+    project_id: issue.project,
     due: issue.due,
+    author: issue.author ?? db.agentName(String(issue.created_by)),
+    imported: issue.imported === 1,
+    created_at: issue.created_at,
+    updated_at: issue.updated_at,
     created_by: issue.created_by,
     version: issue.version,
     field_versions: parseJson(String(issue.field_versions), {}),
@@ -286,6 +380,7 @@ export function getContext(db: Db, actor: Actor, input: Record<string, unknown>)
     deck: clamp(limitInput.deck, 10),
     event: clamp(limitInput.event, 10),
     artifact: clamp(limitInput.artifact, 8),
+    project: clamp(limitInput.project, 20),
   };
   const statusFilter = readStatusFilter(input.filters);
   if (statusFilter === "invalid") {
@@ -306,6 +401,7 @@ export function getContext(db: Db, actor: Actor, input: Record<string, unknown>)
     event: [],
     deck: [],
     artifact: [],
+    project: [],
   };
 
   if (query.trim()) {
@@ -321,6 +417,7 @@ export function getContext(db: Db, actor: Actor, input: Record<string, unknown>)
     if (kinds.has("memory")) buckets.memory = recentMemories(db, actor, limits.memory);
     if (kinds.has("event")) buckets.event = recentEvents(db, limits.event);
     if (kinds.has("artifact")) buckets.artifact = recentArtifacts(db, limits.artifact);
+    if (kinds.has("project")) buckets.project = activeProjects(db, limits.project);
   }
 
   const deckId = typeof input.deck_id === "string" ? input.deck_id : undefined;
@@ -341,10 +438,12 @@ export function getContext(db: Db, actor: Actor, input: Record<string, unknown>)
   return {
     ok: true as const,
     version,
-    index_version: Number(db.meta("index_version") ?? version),
+    index_version: db.indexVersion(),
     ranker: "lexical",
     rerank_applied: false,
     pinned: pinned ? { issue: pinned } : null,
+    projects: buckets.project,
+    capture: db.captureHealth(),
     issues: buckets.issue,
     memories: buckets.memory,
     events: buckets.event,
@@ -356,8 +455,8 @@ export function getContext(db: Db, actor: Actor, input: Record<string, unknown>)
 }
 
 function normalizeKinds(value: unknown): Set<Kind> | null {
-  const all: Kind[] = ["issue", "memory", "event", "deck", "artifact"];
-  if (value === undefined) return new Set(["issue", "memory", "event"]);
+  const all: Kind[] = ["issue", "memory", "event", "deck", "artifact", "project"];
+  if (value === undefined) return new Set(["issue", "memory", "event", "project"]);
   if (!Array.isArray(value)) return null;
   const kinds = new Set<Kind>();
   for (const item of value) {
@@ -414,6 +513,7 @@ function hitToRecord(
       key: issue.key,
       title: issue.title,
       status: issue.status,
+      project: projectName(db, issue.project),
       score,
       snippet: snippet(`${issue.title} ${issue.description}`),
       version: issue.version,
@@ -440,6 +540,11 @@ function hitToRecord(
     const event = db.exec<Record<string, SqlStorageValue>>("SELECT * FROM events WHERE id = ?", id)[0];
     if (!event) return null;
     return { ...presentEvent(event), score, snippet: snippet(String(event.summary)) };
+  }
+  if (kind === "project") {
+    const project = db.exec<ProjectRow>("SELECT * FROM projects WHERE id = ?", id)[0];
+    if (!project) return null;
+    return { ...compactProject(project), score, snippet: snippet(`${project.description} ${project.content}`) };
   }
   if (kind === "artifact") {
     const artifact = db.exec<Record<string, SqlStorageValue>>("SELECT * FROM artifacts WHERE id = ?", id)[0];
@@ -472,6 +577,7 @@ function recentIssues(db: Db, limit: number, statusFilter: string[] | null) {
       key: issue.key,
       title: issue.title,
       status: issue.status,
+      project: projectName(db, issue.project),
       snippet: snippet(`${issue.title} ${issue.description}`),
       version: issue.version,
     });
@@ -498,10 +604,20 @@ function recentMemories(db: Db, actor: Actor, limit: number) {
   }));
 }
 
+/** Rows are inserted in sync id order and never deleted, so rowid order is sync id order without an index. */
 function recentEvents(db: Db, limit: number) {
   return db
-    .exec<Record<string, SqlStorageValue>>("SELECT * FROM events ORDER BY sync_id DESC LIMIT ?", limit)
+    .exec<Record<string, SqlStorageValue>>("SELECT * FROM events ORDER BY rowid DESC LIMIT ?", limit)
     .map((event) => ({ ...presentEvent(event), snippet: snippet(String(event.summary)) }));
+}
+
+function activeProjects(db: Db, limit: number) {
+  return db
+    .exec<ProjectRow>(
+      "SELECT * FROM projects WHERE state NOT IN ('completed', 'canceled') ORDER BY last_activity_at DESC LIMIT ?",
+      limit,
+    )
+    .map(compactProject);
 }
 
 const EVENT_PAGE_MAX = 200;
@@ -550,22 +666,24 @@ export function listEvents(
     cursorTs = decoded.ts;
     cursorSync = decoded.sync_id;
   }
+  // Only the filters given reach SQL, so the planner can use the ts and actor indexes.
+  const where: string[] = [];
+  const binds: SqlStorageValue[] = [];
+  if (since !== null) { where.push("ts >= ?"); binds.push(since); }
+  if (actorName !== null) { where.push("actor = ?"); binds.push(actorName); }
+  if (type !== null) { where.push("type = ?"); binds.push(type); }
+  if (project !== null) { where.push("project = ?"); binds.push(project); }
+  if (unsuperseded) where.push("NOT EXISTS (SELECT 1 FROM events newer WHERE newer.supersedes_id = events.id)");
+  if (cursorTs !== null && cursorSync !== null) {
+    where.push("(ts < ? OR (ts = ? AND sync_id < ?))");
+    binds.push(cursorTs, cursorTs, cursorSync);
+  }
   const rows = db.exec<Record<string, SqlStorageValue>>(
-    `SELECT * FROM events
-     WHERE (? IS NULL OR ts >= ?)
-       AND (? IS NULL OR actor = ?)
-       AND (? IS NULL OR type = ?)
-       AND (? IS NULL OR project = ?)
-       AND (? = 0 OR NOT EXISTS (SELECT 1 FROM events newer WHERE newer.supersedes_id = events.id))
-       AND (
-         ? IS NULL
-         OR ts < ?
-         OR (ts = ? AND sync_id < ?)
-       )
+    `SELECT * FROM events ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
      ORDER BY ts DESC, sync_id DESC
      LIMIT ?`,
-    since, since, actorName, actorName, type, type, project, project, unsuperseded,
-    cursorTs, cursorTs, cursorTs, cursorSync, limit + 1,
+    ...binds,
+    limit + 1,
   );
   const page = rows.slice(0, limit).map(presentEvent);
   const last = page[page.length - 1];
@@ -575,7 +693,7 @@ export function listEvents(
 
 function recentArtifacts(db: Db, limit: number) {
   return db
-    .exec<Record<string, SqlStorageValue>>("SELECT * FROM artifacts ORDER BY sync_id DESC LIMIT ?", limit)
+    .exec<Record<string, SqlStorageValue>>("SELECT * FROM artifacts ORDER BY rowid DESC LIMIT ?", limit)
     .map((artifact) => presentArtifact(artifact));
 }
 

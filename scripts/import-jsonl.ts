@@ -36,6 +36,8 @@ const response = await fetch(`${url.replace(/\/$/, "")}/v1/import`, {
   headers: {
     authorization: `Bearer ${token}`,
     "content-type": "application/json",
+    // Cloudflare's edge can refuse some default client User-Agents (403, "error code: 1010").
+    "user-agent": "duree-import/0.1",
     "x-duree-workspace": workspace,
   },
   body: JSON.stringify({

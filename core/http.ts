@@ -14,6 +14,8 @@ export function statusFor(error: string): number {
       return 409;
     case "unauthorized":
       return 401;
+    case "quota":
+      return 429;
     default:
       return 400;
   }
@@ -38,7 +40,7 @@ export async function handleHttp(store: Store, actor: Actor, request: Request): 
   if (request.method === "GET" && path === "/v1/describe") return json(store.describe(actor));
 
   if (request.method === "POST") {
-    const known = path === "/v1/commit" || path === "/v1/get_context" || path === "/v1/get" || path === "/v1/changes" || path === "/v1/events" || path === "/v1/import" || path === "/admin/tokens" || path === "/admin/tokens/revoke";
+    const known = path === "/v1/commit" || path === "/v1/get_context" || path === "/v1/get" || path === "/v1/changes" || path === "/v1/events" || path === "/v1/import" || path === "/admin/tokens" || path === "/admin/tokens/revoke" || path === "/admin/agents/cap";
     if (known) {
       const parsedBody = await readBody(request);
       if (!parsedBody.ok) return parsedBody.response;
@@ -73,7 +75,11 @@ export async function handleHttp(store: Store, actor: Actor, request: Request): 
         return json(result, result.ok ? 200 : statusFor(result.error));
       }
       if (path === "/admin/tokens") {
-        const result = await store.issueToken(actor, record.name, record.scopes);
+        const result = await store.issueToken(actor, record.name, record.scopes, record.kind ?? "agent", record.daily_cap);
+        return json(result, result.ok ? 200 : statusFor(result.error));
+      }
+      if (path === "/admin/agents/cap") {
+        const result = store.setDailyCap(actor, record.agent, record.daily_cap);
         return json(result, result.ok ? 200 : statusFor(result.error));
       }
       const result = store.revokeToken(actor, record.agent_id);

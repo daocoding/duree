@@ -11,6 +11,14 @@ export const configSchema = z
         default: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/),
         issue_prefix: z.string().regex(/^[A-Z][A-Z0-9]{1,7}$/),
         statuses,
+        require_project: z.boolean(),
+      })
+      .strict(),
+    writes: z
+      .object({
+        /** Changes per agent per UTC day; 0 means no cap. */
+        daily_cap: z.number().int().refine((value) => value === 0 || value >= 100, "0 or at least 100"),
+        capture_stale_hours: z.number().positive(),
       })
       .strict(),
     auth: z
