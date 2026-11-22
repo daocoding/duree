@@ -85,7 +85,7 @@ export function buildMcpServer(store: Store, actor: Actor): McpServer {
   server.registerTool(
     "list_events",
     {
-      description: "Activity events in ts descending order, then sync id. Omit cursor for the first page. Pass next_cursor for the next page. The default page is 50 and a page is at most 200.",
+      description: "Activity events in ts descending order, then sync id. Omit cursor for the first page. Pass next_cursor for the next page. The default page is 50 and a page is at most 200. With two or more filters a call reads at most 1,000 events, so a page can be short or even empty while next_cursor is set: keep paging until next_cursor is null.",
       inputSchema: z.object({
         since: z.string().optional(),
         actor: z.string().optional(),

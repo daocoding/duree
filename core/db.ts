@@ -199,6 +199,9 @@ const SCHEMA = [
   `CREATE INDEX IF NOT EXISTS issues_assignee ON issues(assignee, status)`,
   `CREATE INDEX IF NOT EXISTS projects_activity ON projects(last_activity_at)`,
   `CREATE INDEX IF NOT EXISTS events_type_ts ON events(type, ts)`,
+  // Listing events by project walks the newest events until a page is full. Without this
+  // index a project with fewer events than a page walked the whole log.
+  `CREATE INDEX IF NOT EXISTS events_project_ts ON events(project, ts, sync_id)`,
   // One row per actor named on an event: when anyone last reported on it, and when it last
   // reported itself. Kept at write time so a status read never scans the event log.
   `CREATE TABLE IF NOT EXISTS actor_activity (
@@ -341,6 +344,7 @@ export class Db {
   exec<T>(query: string, ...bindings: SqlStorageValue[]): T[] {
     return this.storage.sql.exec<SqlRow>(query, ...bindings).toArray() as T[];
   }
+
 
   tx<T>(fn: () => T): T {
     return this.storage.transactionSync(fn);

@@ -626,6 +626,8 @@ function activeProjects(db: Db, limit: number) {
 }
 
 const EVENT_PAGE_MAX = 200;
+/** Most rows one event listing reads when filters are checked row by row. */
+const EVENT_WALK_MAX = 1_000;
 
 /** Opaque page cursor: URL-safe base64 of a small JSON object. */
 function encodeCursor(value: Record<string, unknown>): string {
@@ -939,28 +941,60 @@ export function listEvents(
     cursorTs = decoded.ts;
     cursorSync = decoded.sync_id;
   }
-  // Only the filters given reach SQL, so the planner can use the ts and actor indexes.
-  const where: string[] = [];
-  const binds: SqlStorageValue[] = [];
-  if (since !== null) { where.push("ts >= ?"); binds.push(since); }
-  if (actorName !== null) { where.push("actor = ?"); binds.push(actorName); }
-  if (type !== null) { where.push("type = ?"); binds.push(type); }
-  if (project !== null) { where.push("project = ?"); binds.push(project); }
-  if (unsuperseded) where.push("NOT EXISTS (SELECT 1 FROM events newer WHERE newer.supersedes_id = events.id)");
-  if (cursorTs !== null && cursorSync !== null) {
-    where.push("(ts < ? OR (ts = ? AND sync_id < ?))");
-    binds.push(cursorTs, cursorTs, cursorSync);
+  // One filter drives an index walk, newest first; any other filter is checked on each row the
+  // walk reads. The walk reads in chunks (a page, then doubling) and stops after EVENT_WALK_MAX
+  // rows, so no combination of filters can read the whole log. When it stops before a page is
+  // full, next_cursor resumes where it stopped: keep paging until next_cursor is null.
+  const equal = ([["project", project], ["actor", actorName], ["type", type]] as const)
+    .filter((pair): pair is readonly ["project" | "actor" | "type", string] => pair[1] !== null);
+  const [driver, ...others] = equal;
+  const keep: string[] = others.map(([column]) => `${column} = ?`);
+  const keepBinds: SqlStorageValue[] = others.map(([, value]) => value);
+  if (unsuperseded) keep.push("NOT EXISTS (SELECT 1 FROM events newer WHERE newer.supersedes_id = events.id)");
+  const walkMax = keep.length ? EVENT_WALK_MAX : limit + 1;
+  const kept: Array<Record<string, SqlStorageValue>> = [];
+  let walked = 0;
+  let chunk = limit + 1;
+  let ended = false;
+  let atTs = cursorTs;
+  let atSync = cursorSync;
+  while (kept.length <= limit && walked < walkMax && !ended) {
+    const size = Math.min(chunk, walkMax - walked);
+    const where: string[] = [];
+    const binds: SqlStorageValue[] = [];
+    if (driver) { where.push(`${driver[0]} = ?`); binds.push(driver[1]); }
+    if (since !== null) { where.push("ts >= ?"); binds.push(since); }
+    if (atTs !== null && atSync !== null) {
+      // `ts <= ?` is a plain range any ts index can seek to; the OR only sorts out equal times.
+      where.push("ts <= ? AND (ts < ? OR sync_id < ?)");
+      binds.push(atTs, atTs, atSync);
+    }
+    const rows = db.exec<Record<string, SqlStorageValue>>(
+      `SELECT *, ${keep.length ? keep.join(" AND ") : "1"} AS keep__ FROM events
+       ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
+       ORDER BY ts DESC, sync_id DESC
+       LIMIT ?`,
+      ...keepBinds,
+      ...binds,
+      size,
+    );
+    for (const row of rows) {
+      walked++;
+      atTs = String(row.ts);
+      atSync = Number(row.sync_id);
+      if (row.keep__) {
+        kept.push(row);
+        if (kept.length > limit) break;
+      }
+    }
+    if (rows.length < size) ended = true;
+    chunk *= 2;
   }
-  const rows = db.exec<Record<string, SqlStorageValue>>(
-    `SELECT * FROM events ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
-     ORDER BY ts DESC, sync_id DESC
-     LIMIT ?`,
-    ...binds,
-    limit + 1,
-  );
-  const page = rows.slice(0, limit).map(presentEvent);
-  const last = page[page.length - 1];
-  const nextCursor = rows.length > limit && last ? encodeEventCursor(String(last.ts), Number(last.sync_id)) : null;
+  const page = kept.slice(0, limit).map(({ keep__: _keep, ...row }) => presentEvent(row));
+  let resume: { ts: string; sync_id: number } | null = null;
+  if (kept.length > limit) resume = { ts: String(kept[limit - 1]!.ts), sync_id: Number(kept[limit - 1]!.sync_id) };
+  else if (!ended && atTs !== null && atSync !== null) resume = { ts: atTs, sync_id: atSync };
+  const nextCursor = resume ? encodeEventCursor(resume.ts, resume.sync_id) : null;
   return { ok: true as const, version: db.version(), events: page, next_cursor: nextCursor };
 }
 
