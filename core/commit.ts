@@ -417,7 +417,7 @@ function prepareIssueCreate(db: Db, actor: Actor, raw: Op, index: number, ctx: C
         db.touchProject(project, updatedAt);
         db.writeChange({
           sync_id: syncId, commit_id: commitId, entity: "issue", entity_id: id, field: null, op,
-          value: JSON.stringify({ id, key, title, status, project, ...(imported ? { imported: imported.author } : {}) }),
+          value: JSON.stringify(db.snapshot("issues", id)),
           agent_id: actor.id, at: now,
         });
         return { id };
@@ -582,7 +582,7 @@ function prepareComment(db: Db, actor: Actor, raw: Op, index: number) {
         db.touchProject(issue.project, at);
         db.writeChange({
           sync_id: syncId, commit_id: commitId, entity: "issue_comment", entity_id: commentId,
-          field: "body", op, value: JSON.stringify({ issue_id: issue.id, author, body }), agent_id: actor.id,
+          field: "body", op, value: JSON.stringify(db.snapshot("issue_comments", commentId)), agent_id: actor.id,
           at,
         });
         return { id: commentId };
@@ -665,7 +665,7 @@ function prepareMemoryAdd(db: Db, actor: Actor, raw: Op, index: number) {
         }, false);
         db.writeChange({
           sync_id: syncId, commit_id: commitId, entity: "memory", entity_id: id, field: "content", op,
-          value: JSON.stringify({ content, scope, kind }), agent_id: actor.id, at: now,
+          value: JSON.stringify(db.snapshot("memories", id)), agent_id: actor.id, at: now,
         });
         return { id };
       },
@@ -723,7 +723,7 @@ function prepareSupersede(db: Db, actor: Actor, raw: Op, index: number) {
         }, false);
         db.writeChange({
           sync_id: syncId, commit_id: commitId, entity: "memory", entity_id: newId, field: "content", op,
-          value: JSON.stringify({ content, supersedes_id: memory.id }), agent_id: actor.id, at: now,
+          value: JSON.stringify(db.snapshot("memories", newId)), agent_id: actor.id, at: now,
         });
         return { id: newId, createdFrom: memory.id };
       },
@@ -814,7 +814,7 @@ function prepareEvent(db: Db, actor: Actor, raw: Op, index: number) {
         db.touchProject(event.project, event.ts);
         db.writeChange({
           sync_id: syncId, commit_id: commitId, entity: "event", entity_id: id, field: null, op,
-          value: JSON.stringify({ type: event.type, summary: event.summary, ts: event.ts, actor: event.actor }),
+          value: JSON.stringify(db.snapshot("events", id)),
           agent_id: actor.id, at: event.ts,
         });
         return { id };
@@ -855,12 +855,7 @@ function prepareArtifact(db: Db, actor: Actor, raw: Op, index: number) {
         db.touchProject(artifact.project, artifact.ts);
         db.writeChange({
           sync_id: syncId, commit_id: commitId, entity: "artifact", entity_id: id, field: null, op,
-          value: JSON.stringify({
-            path: artifact.path,
-            kind: artifact.kind,
-            ts: artifact.ts,
-            ...(artifact.details ? { details: JSON.parse(artifact.details) } : {}),
-          }),
+          value: JSON.stringify(db.snapshot("artifacts", id)),
           agent_id: actor.id, at: artifact.ts,
         });
         return { id };
@@ -917,7 +912,7 @@ function prepareDeck(db: Db, actor: Actor, raw: Op, index: number, commitDeckId:
         if (search) db.indexDoc({ entity: "deck", entity_id: entryId, title: search.title, text: search.text, sync_id: syncId }, false);
         db.writeChange({
           sync_id: syncId, commit_id: commitId, entity: "deck", entity_id: entryId, field: "payload", op,
-          value: JSON.stringify({ deck_id: deckId, kind }), agent_id: actor.id, at: new Date().toISOString(),
+          value: JSON.stringify(db.snapshot("deck_entries", entryId)), agent_id: actor.id, at: new Date().toISOString(),
         });
         return { id: entryId };
       },
@@ -989,7 +984,7 @@ function prepareProjectCreate(db: Db, actor: Actor, raw: Op, index: number, ctx:
         indexProject(db, { id, name, description, content }, syncId, false);
         db.writeChange({
           sync_id: syncId, commit_id: commitId, entity: "project", entity_id: id, field: null, op,
-          value: JSON.stringify({ name, state, description, content, ...(imported ? { imported: imported.author } : {}) }),
+          value: JSON.stringify(db.snapshot("projects", id)),
           agent_id: actor.id, at,
         });
         return { id };

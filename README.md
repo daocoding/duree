@@ -55,7 +55,7 @@ Point an MCP client at `http://127.0.0.1:8787/mcp` with the same bearer token. T
 | `get_context` | The one read. Ranked issues, memories, activity events, and active projects by last activity, collector capture health, the global version, and changes since the caller's last version. |
 | `commit` | The one write. Atomic batch. Stale `expect` returns current values and applies nothing. |
 | `get` | Full records when a snippet is not enough. Accepts ids, issue keys, project names, and imported source ids. `history: true` adds the last 50 changes to each record. |
-| `changes` | Raw change feed after a sync id. |
+| `changes` | Raw change feed after a sync id. A create carries the whole stored record (every column); an update carries the field and its new value. |
 | `describe` | Schema, enums, caller, version, and the next issue key. |
 | `list_issues` | Issues, most recently changed first, filtered by status, assignee (`"me"` for the caller, `null` for unassigned), and project. Paged. |
 | `list_projects` | Projects by last activity, filtered by state. Paged. |
@@ -120,7 +120,7 @@ bin/duree-mirror            # copy everything new, then exit; run it on a timer
 bin/duree-mirror --status   # what the copy holds, without contacting the hub
 ```
 
-The copy lives in `~/.duree/mirror.sqlite` (or `DUREE_MIRROR_DB`). Every write on the hub takes one number in the change log, and each run asks for the rows after the newest one it holds, starting one row early: that row must come back unchanged, and the hub's head must not be behind the copy, so a reset hub or the wrong `DUREE_URL` stops the run with exit 2 instead of reading as "nothing new". The token needs only the `read` scope. Changes the hub does not show that token, which are other agents' private memories, are counted as `withheld` and are not in the copy. Exit codes: 0 copied or nothing new, 1 token missing or refused, 2 the copy disagrees with the hub, 3 hub unreachable. It needs only Python 3.
+The copy lives in `~/.duree/mirror.sqlite` (or `DUREE_MIRROR_DB`). Every write on the hub takes one number in the change log, and each run asks for the rows after the newest one it holds, starting one row early: that row must come back unchanged, and the hub's head must not be behind the copy, so a reset hub or the wrong `DUREE_URL` stops the run with exit 2 instead of reading as "nothing new". The token needs only the `read` scope. A create's change row carries the whole stored record and an update carries its field, so the copy holds every field of every change it can see (rows written by earlier versions of Duree carried only a few fields per create, and stay as they were). Changes the hub does not show that token, which are other agents' private memories, are counted as `withheld` and are not in the copy. Exit codes: 0 copied or nothing new, 1 token missing or refused, 2 the copy disagrees with the hub, 3 hub unreachable. It needs only Python 3.
 
 ## Extensions
 

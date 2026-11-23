@@ -72,7 +72,7 @@ export function buildMcpServer(store: Store, actor: Actor): McpServer {
   server.registerTool(
     "changes",
     {
-      description: "Change feed after a sync id, in ascending order.",
+      description: "Change feed after a sync id, in ascending order. A create carries the whole stored record; an update carries the field and its new value.",
       inputSchema: z.object({
         since: z.number().optional(),
         limit: z.number().optional(),

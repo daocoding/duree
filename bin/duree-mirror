@@ -15,6 +15,8 @@ row comes back every time and must match the stored copy: the log is append-only
 or a hub whose head is behind the copy (a reset hub, or a different one), stops the run instead of
 reading as "nothing new". Changes the hub does not show this token (other agents' private
 memories) are counted as withheld, not silently skipped; the copy does not hold them.
+A create's change row carries the whole stored record and an update its field, so the copy
+holds every field of every change it can see.
 Exit codes: 0 copied (or nothing new), 1 token missing or refused, 2 the copy disagrees with the
 hub, 3 hub unreachable or answered nonsense.
 """

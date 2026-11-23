@@ -218,6 +218,10 @@ const LATE_INDEXES = [
 
 export type SqlRow = Record<string, SqlStorageValue>;
 
+/** Tables whose creates are carried whole in the change log. */
+export type SnapshotTable = "issues" | "issue_comments" | "memories" | "events" | "artifacts" | "deck_entries" | "projects";
+const JSON_COLUMNS = new Set(["refs", "details", "labels", "tags", "field_versions", "field_writers", "payload"]);
+
 export class Db {
   constructor(
     readonly storage: DurableObjectStorage,
@@ -571,6 +575,30 @@ export class Db {
   agentName(id: string): string {
     const rows = this.exec<{ name: string }>("SELECT name FROM agents WHERE id = ?", id);
     return rows[0]?.name ?? id;
+  }
+
+  /**
+   * The stored row, every column, read back after a create. A create's change row carries it, so
+   * the change log alone can rebuild the record, and a column added later is carried without
+   * touching any writer. One primary-key read. JSON columns are nested rather than re-encoded;
+   * a value that does not parse is kept as stored.
+   */
+  snapshot(table: SnapshotTable, id: string): Record<string, unknown> {
+    const row = this.exec<SqlRow>(`SELECT * FROM ${table} WHERE id = ?`, id)[0];
+    if (!row) throw new Error(`snapshot: no ${table} row ${id}`);
+    const out: Record<string, unknown> = {};
+    for (const [column, value] of Object.entries(row)) {
+      if (JSON_COLUMNS.has(column) && typeof value === "string") {
+        try {
+          out[column] = JSON.parse(value);
+          continue;
+        } catch {
+          // kept as stored below
+        }
+      }
+      out[column] = value;
+    }
+    return out;
   }
 
   writeChange(entry: {
