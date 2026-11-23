@@ -82,6 +82,7 @@ describe("duree-mirror", () => {
     const first = await run(env);
     expect(first.code).toBe(0);
     expect(first.stdout).toContain("copied 8; holds 8 changes up to #10, hub head #10, withheld 2");
+    expect(first.stdout).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ duree-mirror: copied/); // each run is datable from the log
     const copy = held(env.DUREE_MIRROR_DB);
     expect(copy.ids).toEqual([1, 2, 3, 5, 6, 8, 9, 10]);
     expect(JSON.parse(copy.rows[0]!.value)).toEqual({ summary: "event 1" });

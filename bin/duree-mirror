@@ -55,14 +55,14 @@ def set_meta(db, **values):
 
 def status(db):
     held, newest = db.execute("SELECT count(*), coalesce(max(sync_id), 0) FROM changes").fetchone()
-    print(f"duree-mirror: {DB} holds {held} changes up to #{newest}; hub head at last run #{meta(db, 'head', '?')}, "
+    print(f"{now()} duree-mirror: {DB} holds {held} changes up to #{newest}; hub head at last run #{meta(db, 'head', '?')}, "
           f"withheld {meta(db, 'withheld', '0')}, last run {meta(db, 'last_run', 'never')} ({meta(db, 'last_result', '-')})")
 
 
 def fail(db, code, message):
     set_meta(db, last_run=now(), last_result=f"error: {message}")
     db.commit()
-    print(f"duree-mirror: {message}", file=sys.stderr)
+    print(f"{now()} duree-mirror: {message}", file=sys.stderr)
     sys.exit(code)
 
 
@@ -129,11 +129,11 @@ def main():
         # number of changes this token is not shown (other agents' private memories).
         set_meta(db, head=head, withheld=head - held, last_run=now(), last_result=f"ok: copied {copied}")
         db.commit()
-        print(f"duree-mirror: copied {copied}; holds {held} changes up to #{max(since, newest)}, hub head #{head}, withheld {head - held}")
+        print(f"{now()} duree-mirror: copied {copied}; holds {held} changes up to #{max(since, newest)}, hub head #{head}, withheld {head - held}")
     else:
         set_meta(db, head=head, last_run=now(), last_result=f"behind: copied {copied}, more to copy")
         db.commit()
-        print(f"duree-mirror: copied {copied}; holds {held} up to #{since}, hub head #{head}, more to copy next run")
+        print(f"{now()} duree-mirror: copied {copied}; holds {held} up to #{since}, hub head #{head}, more to copy next run")
 
 
 if __name__ == "__main__":
