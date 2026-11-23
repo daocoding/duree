@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Copy a Duree hub's change log into a local SQLite file, so a second machine holds every write.
+
+Usage: duree-mirror            copy everything new since the last run, then exit
+       duree-mirror --status   print what the local copy holds, without contacting the hub
+
+Environment:
+  DUREE_URL          the hub, e.g. https://duree.example.com
+  DUREE_TOKEN_FILE   file holding a token with the read scope (default ~/.duree/mirror-token)
+  DUREE_MIRROR_DB    the local copy (default ~/.duree/mirror.sqlite)
+  DUREE_WORKSPACE    optional workspace name, sent as x-duree-workspace
+
+Run it on a timer (launchd, cron). Each run reads from the newest row it already holds, so that
+row comes back every time and must match the stored copy: the log is append-only, so a mismatch,
+or a hub whose head is behind the copy (a reset hub, or a different one), stops the run instead of
+reading as "nothing new". Changes the hub does not show this token (other agents' private
+memories) are counted as withheld, not silently skipped; the copy does not hold them.
+Exit codes: 0 copied (or nothing new), 1 token missing or refused, 2 the copy disagrees with the
+hub, 3 hub unreachable or answered nonsense.
+"""
+import json, os, sqlite3, sys, time, urllib.error, urllib.request
+
+PAGE = 500
+MAX_PAGES = 200  # one run copies at most 100,000 rows; the next run continues
+
+home = os.path.expanduser("~")
+DB = os.environ.get("DUREE_MIRROR_DB", os.path.join(home, ".duree", "mirror.sqlite"))
+
+
+def now():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def open_db():
+    os.makedirs(os.path.dirname(DB), exist_ok=True)
+    db = sqlite3.connect(DB)
+    db.execute("""CREATE TABLE IF NOT EXISTS changes (
+        sync_id INTEGER PRIMARY KEY, commit_id TEXT NOT NULL, entity TEXT NOT NULL, entity_id TEXT NOT NULL,
+        field TEXT, op TEXT NOT NULL, value TEXT, agent_id TEXT NOT NULL, at TEXT NOT NULL, copied_at TEXT NOT NULL)""")
+    db.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    return db
+
+
+def meta(db, key, default=None):
+    row = db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+    return row[0] if row else default
+
+
+def set_meta(db, **values):
+    for key, value in values.items():
+        db.execute("INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, str(value)))
+
+
+def status(db):
+    held, newest = db.execute("SELECT count(*), coalesce(max(sync_id), 0) FROM changes").fetchone()
+    print(f"duree-mirror: {DB} holds {held} changes up to #{newest}; hub head at last run #{meta(db, 'head', '?')}, "
+          f"withheld {meta(db, 'withheld', '0')}, last run {meta(db, 'last_run', 'never')} ({meta(db, 'last_result', '-')})")
+
+
+def fail(db, code, message):
+    set_meta(db, last_run=now(), last_result=f"error: {message}")
+    db.commit()
+    print(f"duree-mirror: {message}", file=sys.stderr)
+    sys.exit(code)
+
+
+def main():
+    db = open_db()
+    if "--status" in sys.argv[1:]:
+        status(db); return
+    url = os.environ.get("DUREE_URL", "").rstrip("/")
+    if not url:
+        fail(db, 1, "DUREE_URL is not set")
+    token_file = os.environ.get("DUREE_TOKEN_FILE", os.path.join(home, ".duree", "mirror-token"))
+    try:
+        token = open(token_file).read().strip()
+    except OSError:
+        token = ""
+    if not token:
+        fail(db, 1, f"no token in {token_file}")
+    headers = {"authorization": "Bearer " + token, "content-type": "application/json", "user-agent": "duree-mirror/0.1"}
+    if os.environ.get("DUREE_WORKSPACE"):
+        headers["x-duree-workspace"] = os.environ["DUREE_WORKSPACE"]
+
+    newest = db.execute("SELECT coalesce(max(sync_id), 0) FROM changes").fetchone()[0]
+    since = max(0, newest - 1)  # re-read the newest held row: it must come back unchanged
+    copied = 0
+    head = 0
+    caught_up = False
+    for _ in range(MAX_PAGES):
+        req = urllib.request.Request(url + "/v1/changes", data=json.dumps({"since": since, "limit": PAGE}).encode(), headers=headers)
+        try:
+            reply = json.load(urllib.request.urlopen(req, timeout=30))
+        except urllib.error.HTTPError as error:
+            if error.code in (401, 403):
+                fail(db, 1, f"token refused ({error.code})")
+            fail(db, 3, f"hub answered HTTP {error.code}")
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as error:
+            fail(db, 3, f"hub unreachable: {type(error).__name__}")
+        if not reply.get("ok"):
+            fail(db, 3, f"hub refused the read: {reply.get('error')}")
+        head = max(head, int(reply.get("version") or 0))
+        if head < newest:
+            fail(db, 2, f"hub head #{head} is behind the copy's #{newest}: the hub was reset, or DUREE_URL names another hub")
+        if reply.get("truncated") and not reply["changes"]:
+            fail(db, 3, "hub said there is more but sent an empty page")
+        stamp = now()
+        for change in reply["changes"]:
+            sid = int(change["sync_id"])
+            value = None if change["value"] is None else json.dumps(change["value"], ensure_ascii=False, sort_keys=True)
+            row = (sid, change["commit_id"], change["entity"], change["id"], change["field"], change["op"], value, change["agent_id"], change["at"])
+            stored = db.execute("SELECT sync_id, commit_id, entity, entity_id, field, op, value, agent_id, at FROM changes WHERE sync_id = ?", (sid,)).fetchone()
+            if stored is not None:
+                if tuple(stored) != row:
+                    fail(db, 2, f"change #{sid} differs from the stored copy; the log is append-only, so stop and look")
+            else:
+                db.execute("INSERT INTO changes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", row + (stamp,))
+                copied += 1
+            since = sid
+        db.commit()
+        if not reply.get("truncated"):
+            caught_up = True
+            break
+    held = db.execute("SELECT count(*) FROM changes").fetchone()[0]
+    if caught_up:
+        # Every change takes one number, so once caught up, head minus rows held is exactly the
+        # number of changes this token is not shown (other agents' private memories).
+        set_meta(db, head=head, withheld=head - held, last_run=now(), last_result=f"ok: copied {copied}")
+        db.commit()
+        print(f"duree-mirror: copied {copied}; holds {held} changes up to #{max(since, newest)}, hub head #{head}, withheld {head - held}")
+    else:
+        set_meta(db, head=head, last_run=now(), last_result=f"behind: copied {copied}, more to copy")
+        db.commit()
+        print(f"duree-mirror: copied {copied}; holds {held} up to #{since}, hub head #{head}, more to copy next run")
+
+
+if __name__ == "__main__":
+    main()

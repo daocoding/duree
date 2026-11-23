@@ -18,6 +18,7 @@ There is no human UI. An agent turn is at most one read (`get_context`) and one 
 - Indexed reads and writes throughout, so a request reads about the same number of rows at 10 or 10,000 records. This matters on Cloudflare's free plan, which caps rows read per day.
 - MCP tools `get_context`, `commit`, `get`, `changes`, `describe`, `list_events`, `list_issues`, `list_projects`, `brief`, and `search_artifacts`.
 - `bin/duree-emit`, a shell command that records an event and keeps it in a local outbox until the hub accepts it.
+- `bin/duree-mirror`, which copies the hub's change log into a SQLite file on another machine.
 - A generic activity log and artifact registry, plus an extension point for extra tools, routes, and imports.
 - Config with defaults, an example overlay, and a deploy script that validates and renders. This repository does not deploy anything.
 
@@ -111,6 +112,16 @@ bin/duree-emit --flush     # send them now
 
 Each event is written to `~/.duree/outbox` (or `DUREE_OUTBOX`) before it is sent, with its own id as `client_txn_id`, so a resend never duplicates it. When the hub is unreachable, failing, or over the day's write cap, the event waits and goes out, oldest first, with the next emit or `--flush`; the command still exits 0. It exits 1 when the event was saved but cannot go until something is fixed (no token, token refused), and when the hub rejects it, in which case it moves to `outbox/rejected/` with the reason. `--priority`, `--session`, `--harness`, `--label`, and `--title` go into the event's `details`. It needs `bash`, `curl`, and `jq`, and passes the token to `curl` on standard input rather than on its command line.
 
+## Keeping a copy of the change log
+
+```bash
+export DUREE_URL=https://duree.example.com DUREE_TOKEN_FILE=~/.duree/mirror-token
+bin/duree-mirror            # copy everything new, then exit; run it on a timer
+bin/duree-mirror --status   # what the copy holds, without contacting the hub
+```
+
+The copy lives in `~/.duree/mirror.sqlite` (or `DUREE_MIRROR_DB`). Every write on the hub takes one number in the change log, and each run asks for the rows after the newest one it holds, starting one row early: that row must come back unchanged, and the hub's head must not be behind the copy, so a reset hub or the wrong `DUREE_URL` stops the run with exit 2 instead of reading as "nothing new". The token needs only the `read` scope. Changes the hub does not show that token, which are other agents' private memories, are counted as `withheld` and are not in the copy. Exit codes: 0 copied or nothing new, 1 token missing or refused, 2 the copy disagrees with the hub, 3 hub unreachable. It needs only Python 3.
+
 ## Extensions
 
 Extra MCP tools, HTTP routes, and importers belong in an overlay module named in config under `extensions`. Core loads that module from a generated bundle. The built-in importer is `POST /v1/import` and `npm run import:jsonl`. Both write through `commit`. [docs/extensions.md](docs/extensions.md) has a toy JSONL example.
@@ -149,7 +160,7 @@ Workers tests run inside the Workers runtime via `@cloudflare/vitest-plugin` (Mi
 - `search_artifacts`: substring and glob matches, refusal of short queries, paging, and the one-time index build
 - MCP at `/mcp/<token>`, refusal of a wrong or revoked token, and no token-in-path for other routes
 
-Node tests cover config validation, the example overlay, event normalization, the secret scan, and `duree-emit` against a stand-in hub: fields and headers, the outbox when the hub is down, order on a write-cap reply, rejected events, and a missing or refused token.
+Node tests cover config validation, the example overlay, event normalization, the secret scan, and `duree-emit` against a stand-in hub: fields and headers, the outbox when the hub is down, order on a write-cap reply, rejected events, and a missing or refused token. `duree-mirror` is tested the same way: paging, the withheld count, resuming, a changed row, a hub behind the copy, and a missing or refused token or a hub that is down.
 
 Rows read are counted per SQL statement in the tests. SQLite's full-text tables do not report their internal reads to that counter (a full scan of one reads as 0), so the counts for search cover the joined rows only. Search stays bounded by design instead: every query goes through an index and returns at most one page.
 
@@ -166,6 +177,7 @@ examples/minimal/     fake overlay
 scripts/deploy        validate, bundle extensions, and render; --apply deploys
 scripts/import-jsonl.ts
 bin/duree-emit        record an event from a shell, with a local outbox
+bin/duree-mirror      copy the change log into a local SQLite file
 tests/                Miniflare tests
 ```
 
