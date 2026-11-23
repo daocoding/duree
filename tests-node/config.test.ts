@@ -28,6 +28,30 @@ describe("config", () => {
     expect(rendered.vars).toMatchObject({ DUREE_REQUIRE_PROJECT: "0", DUREE_DAILY_CAP: "2000", DUREE_CAPTURE_STALE_HOURS: "3" });
   });
 
+  it("serves a custom domain and can turn off the workers.dev address", () => {
+    const dir = mkdtempSync(join(tmpdir(), "duree-domain-"));
+    writeFileSync(join(dir, "hub.yaml"), "workspace:\n  issue_prefix: EX\n");
+    writeFileSync(join(dir, "wrangler.overlay.toml"), 'name = "duree-x"\ncustom_domain = "duree.example.com"\nworkers_dev = false\n');
+    const rendered = JSON.parse(renderWrangler(loadConfig({ root: repoRoot(), overlayDir: dir }))) as Record<string, unknown>;
+    expect(rendered.routes).toEqual([{ pattern: "duree.example.com", custom_domain: true }]);
+    expect(rendered.workers_dev).toBe(false);
+
+    const plain = JSON.parse(renderWrangler(loadConfig({ root: repoRoot(), overlayDir: "examples/minimal" }))) as Record<string, unknown>;
+    expect(plain.routes).toBeUndefined();
+    expect(plain.workers_dev).toBeUndefined();
+
+    for (const [line, field] of [
+      ['custom_domain = "https://duree.example.com"', /custom_domain/],
+      ['custom_domain = "duree.example.com/mcp"', /custom_domain/],
+      ['custom_domain = "Duree.Example.com"', /custom_domain/],
+      ['workers_dev = "no"', /workers_dev/],
+      ["workers_dev = false", /workers_dev/],
+    ] as const) {
+      writeFileSync(join(dir, "wrangler.overlay.toml"), `${line}\n`);
+      expect(() => loadConfig({ root: repoRoot(), overlayDir: dir }), line).toThrow(field);
+    }
+  });
+
   it("rejects a daily cap smaller than one full commit", () => {
     const dir = mkdtempSync(join(tmpdir(), "duree-cap-"));
     writeFileSync(join(dir, "hub.yaml"), "writes:\n  daily_cap: 50\n");

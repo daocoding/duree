@@ -7,6 +7,32 @@ import { ConfigError, configSchema, formatConfigError, isPlainObject, mergeConfi
 export interface OverlayFiles {
   account_id?: string;
   worker_name?: string;
+  /** A hostname on a zone in the same account, served by the Worker directly. */
+  custom_domain?: string;
+  /** false turns off the account's workers.dev address for this Worker. */
+  workers_dev?: boolean;
+}
+
+const HOSTNAME = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
+
+function readOverlayFields(parsed: Record<string, string>): OverlayFiles {
+  const fields: OverlayFiles = { account_id: parsed.account_id, worker_name: parsed.name };
+  if (parsed.custom_domain !== undefined) {
+    if (!HOSTNAME.test(parsed.custom_domain)) {
+      throw new ConfigError("wrangler.overlay.toml custom_domain", "must be a bare lowercase hostname, like duree.example.com (no scheme, port, or path)");
+    }
+    fields.custom_domain = parsed.custom_domain;
+  }
+  if (parsed.workers_dev !== undefined) {
+    if (parsed.workers_dev !== "true" && parsed.workers_dev !== "false") {
+      throw new ConfigError("wrangler.overlay.toml workers_dev", "must be true or false");
+    }
+    fields.workers_dev = parsed.workers_dev === "true";
+  }
+  if (fields.workers_dev === false && !fields.custom_domain) {
+    throw new ConfigError("wrangler.overlay.toml workers_dev", "false needs a custom_domain, or the Worker has no address");
+  }
+  return fields;
 }
 
 export interface LoadedConfig {
@@ -79,8 +105,7 @@ export function loadConfig(options: { root?: string; overlayDir?: string } = {})
     overlayDoc = readYamlFile(hub);
     const wranglerPath = join(dir, "wrangler.overlay.toml");
     if (existsSync(wranglerPath)) {
-      const parsed = parseOverlayToml(readFileSync(wranglerPath, "utf8"));
-      overlay = { account_id: parsed.account_id, worker_name: parsed.name };
+      overlay = readOverlayFields(parseOverlayToml(readFileSync(wranglerPath, "utf8")));
     }
   }
   const merged = mergeConfig(defaults, overlayDoc);
@@ -128,6 +153,8 @@ export function renderWrangler(loaded: LoadedConfig): string {
     compatibility_date: "2026-11-04",
     compatibility_flags: ["nodejs_compat"],
     ...(overlay.account_id ? { account_id: overlay.account_id } : {}),
+    ...(overlay.custom_domain ? { routes: [{ pattern: overlay.custom_domain, custom_domain: true }] } : {}),
+    ...(overlay.workers_dev !== undefined ? { workers_dev: overlay.workers_dev } : {}),
     vars: {
       DUREE_WORKSPACE: config.workspace.default,
       DUREE_ISSUE_PREFIX: config.workspace.issue_prefix,

@@ -98,7 +98,7 @@ npm run deploy -- --overlay examples/minimal
 
 That validates the overlay, merges it onto the defaults, and writes `dist/wrangler.rendered.json`. It does not deploy. `--apply` runs `wrangler deploy` and refuses the example account id. Set `DUREE_BOOTSTRAP_TOKEN` with `wrangler secret put` on a real account. The rendered file never contains that token, and it never turns on the local dev-auth flag.
 
-A private overlay (not in this repo) should pin `core` and override only what differs. Tokens stay in Cloudflare secrets.
+A private overlay (not in this repo) should pin `core` and override only what differs. Tokens stay in Cloudflare secrets. In the overlay's `wrangler.overlay.toml`, `custom_domain = "duree.example.com"` serves the Worker on a hostname in a zone on the same account (Cloudflare creates the DNS record), and `workers_dev = false` turns off the account's `workers.dev` address once a custom domain is set.
 
 ## Recording events from a shell
 
