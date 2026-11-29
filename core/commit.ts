@@ -39,6 +39,21 @@ const MAX_PROJECT_CONTENT = 200_000;
 /** Facts one commit has declared so far, so a later change can use what an earlier one creates. */
 interface CommitContext {
   newProjects: Set<string>;
+  /** `issue:<id>:<field>` and `project:<id>:<field>` already set by an earlier change in this commit. */
+  fieldsSet: Set<string>;
+}
+
+/**
+ * Two changes to one field of one record in one commit would both be checked against the
+ * version from before the commit, and the second would silently replace the first.
+ */
+function claimField(ctx: CommitContext, entity: string, id: string, field: string, index: number, op: string): Problem | null {
+  const key = `${entity}:${id}:${field}`;
+  if (ctx.fieldsSet.has(key)) {
+    return problem(index, op, `${field} of ${id} is already set earlier in this commit; send one change per field`);
+  }
+  ctx.fieldsSet.add(key);
+  return null;
 }
 
 /** Original author and time for a record copied from another system. Admin only. */
@@ -119,7 +134,7 @@ export function commit(db: Db, actor: Actor, input: unknown): CommitResult {
     const problems: Problem[] = [];
     const conflicts: Conflict[] = [];
     const prepared: Prepared[] = [];
-    const ctx: CommitContext = { newProjects: new Set() };
+    const ctx: CommitContext = { newProjects: new Set(), fieldsSet: new Set() };
     changes.forEach((raw: unknown, index: number) => {
       if (!isRecord(raw) || typeof raw.op !== "string") {
         problems.push(problem(index, "?", "each change needs an op"));
@@ -252,11 +267,11 @@ function prepare(
     case "project.create":
       return prepareProjectCreate(db, actor, raw, index, ctx);
     case "project.set":
-      return prepareProjectSet(db, actor, raw, index);
+      return prepareProjectSet(db, actor, raw, index, ctx);
     case "issue.create":
       return prepareIssueCreate(db, actor, raw, index, ctx);
     case "issue.set":
-      return prepareIssueSet(db, actor, raw, index);
+      return prepareIssueSet(db, actor, raw, index, ctx);
     case "issue.comment":
       return prepareComment(db, actor, raw, index);
     case "issue.link":
@@ -426,7 +441,7 @@ function prepareIssueCreate(db: Db, actor: Actor, raw: Op, index: number, ctx: C
   };
 }
 
-function prepareIssueSet(db: Db, actor: Actor, raw: Op, index: number) {
+function prepareIssueSet(db: Db, actor: Actor, raw: Op, index: number, ctx: CommitContext) {
   const op = "issue.set";
   const id = typeof raw.id === "string" ? raw.id : "";
   const field = typeof raw.field === "string" ? raw.field : "";
@@ -436,6 +451,8 @@ function prepareIssueSet(db: Db, actor: Actor, raw: Op, index: number) {
   }
   const issue = loadIssue(db, id);
   if (!issue || issue.deleted) return { problem: problem(index, op, "issue not found") };
+  const twice = claimField(ctx, "issue", issue.id, field, index, op);
+  if (twice) return { problem: twice };
   const fieldVersions = versions(issue.field_versions);
   const actual = fieldVersions[field] ?? issue.version;
   const expectRequired = (GUARDED_ISSUE_FIELDS as readonly string[]).includes(field);
@@ -477,8 +494,10 @@ function prepareIssueSet(db: Db, actor: Actor, raw: Op, index: number) {
     prepared: {
       op,
       apply(syncId: number, commitId: string) {
-        const nextVersions = { ...fieldVersions, [field]: syncId };
-        const nextWriters = { ...writers(issue.field_writers), [field]: actor.id };
+        // Re-read: an earlier change in this commit may have set another field of this issue.
+        const fresh = loadIssue(db, issue.id) ?? issue;
+        const nextVersions = { ...versions(fresh.field_versions), [field]: syncId };
+        const nextWriters = { ...writers(fresh.field_writers), [field]: actor.id };
         const stored = field === "labels" ? JSON.stringify(normalized) : (normalized as string | number | null);
         db.exec(
           `UPDATE issues SET ${field} = ?, version = ?, field_versions = ?, field_writers = ?, updated_at = ? WHERE id = ?`,
@@ -493,8 +512,8 @@ function prepareIssueSet(db: Db, actor: Actor, raw: Op, index: number) {
         db.touchProject(issue.project, at);
         if (field === "project") db.touchProject(normalized as string | null, at);
         if (field === "title" || field === "description") {
-          const title = field === "title" ? String(normalized) : issue.title;
-          const description = field === "description" ? String(normalized) : issue.description;
+          const title = field === "title" ? String(normalized) : fresh.title;
+          const description = field === "description" ? String(normalized) : fresh.description;
           db.indexDoc({ entity: "issue", entity_id: issue.id, title, text: `${title}\n${description}`, sync_id: syncId });
         }
         db.writeChange({
@@ -993,7 +1012,7 @@ function prepareProjectCreate(db: Db, actor: Actor, raw: Op, index: number, ctx:
   };
 }
 
-function prepareProjectSet(db: Db, actor: Actor, raw: Op, index: number) {
+function prepareProjectSet(db: Db, actor: Actor, raw: Op, index: number, ctx: CommitContext) {
   const op = "project.set";
   const id = typeof raw.id === "string" ? raw.id.trim() : "";
   const field = typeof raw.field === "string" ? raw.field : "";
@@ -1003,6 +1022,8 @@ function prepareProjectSet(db: Db, actor: Actor, raw: Op, index: number) {
   }
   const project = db.findProject(id);
   if (!project) return { problem: problem(index, op, "project not found") };
+  const twice = claimField(ctx, "project", project.id, field, index, op);
+  if (twice) return { problem: twice };
   const fieldVersions = versions(project.field_versions);
   const actual = fieldVersions[field] ?? project.version;
   if ((GUARDED_PROJECT_FIELDS as readonly string[]).includes(field) && typeof raw.expect !== "number") {
@@ -1040,15 +1061,17 @@ function prepareProjectSet(db: Db, actor: Actor, raw: Op, index: number) {
       op,
       apply(syncId: number, commitId: string) {
         const now = new Date().toISOString();
-        const nextVersions = { ...fieldVersions, [field]: syncId };
-        const nextWriters = { ...writers(project.field_writers), [field]: actor.id };
+        // Re-read: an earlier change in this commit may have set another field of this project.
+        const fresh = db.findProject(project.id) ?? project;
+        const nextVersions = { ...versions(fresh.field_versions), [field]: syncId };
+        const nextWriters = { ...writers(fresh.field_writers), [field]: actor.id };
         db.exec(
           `UPDATE projects SET ${field} = ?, version = ?, field_versions = ?, field_writers = ?, updated_at = ?,
              last_activity_at = MAX(last_activity_at, ?) WHERE id = ?`,
           next, syncId, JSON.stringify(nextVersions), JSON.stringify(nextWriters), now, now, project.id,
         );
         if (field !== "state") {
-          const updated = { ...project, [field]: next };
+          const updated = { ...fresh, [field]: next };
           indexProject(db, updated, syncId, true);
         }
         db.writeChange({

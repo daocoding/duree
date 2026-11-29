@@ -4,4 +4,6 @@ declare module "cloudflare:test" {
     callback: (instance: unknown, state: DurableObjectState) => R | Promise<R>,
   ): Promise<R>;
   export function evictDurableObject(stub: DurableObjectStub): Promise<void>;
+  export const SELF: Fetcher;
+  export function listDurableObjectIds(namespace: DurableObjectNamespace<any>): Promise<DurableObjectId[]>;
 }

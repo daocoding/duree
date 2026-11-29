@@ -10,10 +10,10 @@ There is no human UI. An agent turn is at most one read (`get_context`) and one 
 
 ## What Phase 1 ships
 
-- A Cloudflare Worker and one SQLite-backed Durable Object per workspace.
+- A Cloudflare Worker and one SQLite-backed Durable Object per workspace. The Worker opens only the configured workspace (`workspace.default`, plus any names in the `DUREE_WORKSPACES` variable); any other `x-duree-workspace` gets 404 before storage is touched, since opening a new name would create its storage.
 - Projects, issues, memory facts, activity events, artifacts, and a monotonic change log.
 - Field-level last-writer-wins, required `expect` on status, assignee, and memory supersede, and idempotent `client_txn_id`s.
-- Lexical search (FTS5) updated in the same transaction as the write.
+- Lexical search (FTS5) updated in the same transaction as the write. Chinese, Japanese, and Korean are indexed by character and character pair, so a word inside a title and a two-character word are found.
 - A per-agent daily cap on written changes, and capture health for collectors that write on other agents' behalf.
 - Indexed reads and writes throughout, so a request reads about the same number of rows at 10 or 10,000 records. This matters on Cloudflare's free plan, which caps rows read per day.
 - MCP tools `get_context`, `commit`, `get`, `changes`, `describe`, `list_events`, `list_issues`, `list_projects`, `brief`, and `search_artifacts`.
@@ -67,7 +67,7 @@ Point an MCP client at `http://127.0.0.1:8787/mcp` with the same bearer token. T
 
 `event.append` records an activity entry: `type` (a short lowercase word), `summary`, optional `actor`, `ts`, `project`, `status`, `refs`, `issue`, `supersedes`, and `details`. Entries are append-only. A later event can point at the one it replaces with `supersedes`. Artifacts are `{ path, producer, ts, kind, note, details }`. Unknown artifact fields are kept in `details`. `POST /v1/import` loads JSONL-shaped arrays through `commit`, so a repeated `client_txn_id` replays and a repeated row `id` does not duplicate. `POST /v1/events` and the `list_events` tool page the activity log: omit `cursor` for the first page (default 50, at most 200), then pass `next_cursor`. Order is `ts` descending, then sync id. One filter is answered from an index; when two or more are given, a call reads at most 1,000 events and checks the other filters on each, so a page can be short, even empty, while `next_cursor` is set. Keep paging until `next_cursor` is null. See [docs/extensions.md](docs/extensions.md).
 
-`issue.set` on `status` and `assignee` requires `expect` (the field's current version). `memory.supersede` requires `expect` and writes a new fact that points at the old one. Description accepts `replace: { anchor, with }` and fails when the anchor is gone.
+`issue.set` on `status` and `assignee` requires `expect` (the field's current version). `memory.supersede` requires `expect` and writes a new fact that points at the old one. Description accepts `replace: { anchor, with }` and fails when the anchor is gone. A commit may set several fields of one issue or project, each against its own version, but one field only once; setting it twice in one commit is refused.
 
 A project has a `name` (unique, matched without case), a `state` (`backlog`, `planned`, `started`, `paused`, `completed`, `canceled`), a short `description` (at most 255 characters), and long `content`. `project.set` on `content` requires `expect`; every earlier value stays in the change log and comes back from `get` with `history: true`. An issue's `project` must name an existing project, or the write fails, so a typo cannot start a second project. A commit can create a project and then use it, in that order. With `workspace.require_project: true`, every issue must name one. Activity on a project (issue writes, comments, and events or artifacts whose `project` matches its name) moves its `last_activity_at` forward; an older timestamp never moves it back.
 

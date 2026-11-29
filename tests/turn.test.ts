@@ -8,7 +8,8 @@ describe("one read, one write", () => {
   it("answers health from the worker and forwards an authenticated call", async () => {
     const health = await worker.fetch(new Request("http://duree.test/health"));
     expect(health.status).toBe(200);
-    const name = workspaceName();
+    // The worker opens only the workspace it is configured for (DUREE_WORKSPACE, "main" in tests).
+    const name = "main";
     const denied = await worker.fetch(
       new Request("http://duree.test/v1/describe", { headers: { "x-duree-workspace": name } }),
     );
@@ -27,6 +28,12 @@ describe("one read, one write", () => {
     expect(body.schema_version).toBe(3);
     expect(body.workspace).toBe(name);
     expect(body.agent_id).toBeTruthy();
+    const other = await worker.fetch(
+      new Request("http://duree.test/v1/describe", {
+        headers: { authorization: `Bearer ${TOKEN}`, accept: "application/json", "x-duree-workspace": workspaceName() },
+      }),
+    );
+    expect(other.status).toBe(404);
   });
 
   it("reads context and commits a batch that the next read can see", async () => {

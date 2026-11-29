@@ -2,6 +2,8 @@ declare namespace Cloudflare {
   interface Env {
     WORKSPACE: DurableObjectNamespace<import("./workspace").Workspace>;
     DUREE_WORKSPACE: string;
+    /** Extra workspace names this hub may open, comma-separated. Any other name is refused before storage opens. */
+    DUREE_WORKSPACES?: string;
     DUREE_ISSUE_PREFIX: string;
     DUREE_STATUSES: string;
     /** First issue number for new keys. The counter is only ever raised to it, never lowered. */

@@ -1,4 +1,5 @@
 import { sha256Hex } from "./hash";
+import { hasCjk, indexText } from "./ranker/lexical";
 import type { Actor, Quota } from "./types";
 import { SCHEMA_VERSION } from "./types";
 
@@ -259,6 +260,7 @@ export class Db {
     if (Number.isInteger(start) && start > 1) this.bumpIssueSeq(start - 1);
     this.linkSearchRowids();
     this.linkArtifactTrigrams();
+    this.indexCjkOnce();
     this.backfillActorActivity();
   }
 
@@ -321,6 +323,26 @@ export class Db {
        SELECT rowid, doc_id, entity, entity_id, title, text FROM search_docs`,
     );
     this.setMeta("search_rowids", "1");
+  }
+
+  /**
+   * Documents written before indexText() existed are re-indexed once. Only documents that
+   * contain Chinese, Japanese or Korean change, so only those are rewritten.
+   */
+  private indexCjkOnce(): void {
+    if (this.meta("search_cjk") === "1") return;
+    const rows = this.exec<{ rid: number; doc_id: string; entity: string; entity_id: string; title: string; text: string }>(
+      "SELECT rowid AS rid, doc_id, entity, entity_id, title, text FROM search_docs",
+    );
+    for (const row of rows) {
+      if (!hasCjk(row.title) && !hasCjk(row.text)) continue;
+      this.storage.sql.exec("DELETE FROM search_fts WHERE rowid = ?", row.rid);
+      this.storage.sql.exec(
+        "INSERT INTO search_fts(rowid, doc_id, entity, entity_id, title, text) VALUES (?, ?, ?, ?, ?, ?)",
+        row.rid, row.doc_id, row.entity, row.entity_id, indexText(row.title), indexText(row.text),
+      );
+    }
+    this.setMeta("search_cjk", "1");
   }
 
   /** Artifacts written before the trigram index existed are added to it once. */
@@ -651,8 +673,8 @@ export class Db {
       docId,
       doc.entity,
       doc.entity_id,
-      title,
-      text,
+      indexText(title),
+      indexText(text),
     );
   }
 
